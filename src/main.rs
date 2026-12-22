@@ -74,10 +74,16 @@ fn scrub_sentry_text(s: &mut String, profile: &str, user: &str) {
     *s = redact_ipv4(s);
 }
 
+#[cfg(not(debug_assertions))]
+const DEFAULT_SENTRY_DSN: &str =
+    "https://676e58fc2418f12e31b50d19ea15a427@o458165.ingest.us.sentry.io/4512646670516224";
+
 fn init_sentry() -> Option<sentry::ClientInitGuard> {
     #[cfg(not(debug_assertions))]
     {
-        let dsn = option_env!("SENTRY_DSN").filter(|s| !s.is_empty())?;
+        let dsn = option_env!("SENTRY_DSN")
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_SENTRY_DSN);
         let user = std::env::var("USERNAME").unwrap_or_default();
         let profile = std::env::var("USERPROFILE").unwrap_or_default();
         let mut opts = sentry::ClientOptions::default();
