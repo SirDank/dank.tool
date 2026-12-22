@@ -21,18 +21,21 @@ jobs:
 
       - name: Build release binary
         env:
-          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+          SENTRY_DSN: https://676e58fc2418f12e31b50d19ea15a427@o458165.ingest.us.sentry.io/4512646670516224
           UPDATE_PUBKEY_HEX: ${{ secrets.UPDATE_PUBKEY_HEX }}
         run: cargo build --release
 
       - name: Upload PDB symbols to Sentry (optional)
-        if: env.SENTRY_AUTH_TOKEN != ''
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-          SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
-          SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
+          SENTRY_ORG: dankware
+          SENTRY_PROJECT: dank-tool
         shell: pwsh
         run: |
+          if (-not $env:SENTRY_AUTH_TOKEN) {
+            Write-Host "SENTRY_AUTH_TOKEN not set; skipping PDB upload"
+            exit 0
+          }
           sentry-cli debug-files upload --include-sources target\release\dank_tool.pdb
 
       - name: Install pinned Inno Setup 7.1.1
@@ -70,6 +73,17 @@ jobs:
             ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
             Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ascii
 
+      - name: Sign SHA256SUMS.txt with Ed25519 (optional)
+        env:
+          UPDATE_SIGNING_KEY_HEX: ${{ secrets.UPDATE_SIGNING_KEY_HEX }}
+        shell: pwsh
+        run: |
+          if (-not $env:UPDATE_SIGNING_KEY_HEX) {
+            Write-Host "UPDATE_SIGNING_KEY_HEX not set; skipping SHA256SUMS.txt.sig"
+            exit 0
+          }
+          node -e "const fs=require('fs'),c=require('crypto');const seed=Buffer.from(process.env.UPDATE_SIGNING_KEY_HEX.trim(),'hex');if(seed.length!==32)throw new Error('UPDATE_SIGNING_KEY_HEX must be 32 bytes hex');const pkcs8=Buffer.concat([Buffer.from('302e020100300506032b657004220420','hex'),seed]);const key=c.createPrivateKey({key:pkcs8,format:'der',type:'pkcs8'});const sig=c.sign(null,fs.readFileSync('dist/SHA256SUMS.txt'),key);fs.writeFileSync('dist/SHA256SUMS.txt.sig',sig);console.log('Wrote dist/SHA256SUMS.txt.sig ('+sig.length+' bytes)');"
+
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
@@ -99,5 +113,6 @@ jobs:
             dist/dank-tool-setup-*.exe
             dist/dank-tool-*-portable.zip
             dist/SHA256SUMS.txt
+            dist/SHA256SUMS.txt.sig
           body_path: ${{ steps.notes.outputs.has_notes == 'true' && format('{0}\release_notes.md', runner.temp) || '' }}
           generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}
