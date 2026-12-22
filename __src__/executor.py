@@ -50,9 +50,32 @@ from ursina.scripts.smooth_follow import SmoothFollow
 WINDOWS = os.name == "nt" and "WINELOADER" not in os.environ
 if WINDOWS:
     from pypresence import Presence
+
+if WINDOWS:
+    system32 = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32")
+    powershell_dir = os.path.join(system32, "WindowsPowerShell", "v1.0")
+    paths = os.environ.get("PATH", "").split(os.pathsep)
+    for path_dir in (system32, powershell_dir, os.environ.get("SystemRoot", "C:\\Windows")):
+        if path_dir and path_dir not in paths:
+            paths.append(path_dir)
+    os.environ["PATH"] = os.pathsep.join(paths)
     from win11toast import notify
 
 # debug env variables
+
+
+def safe_mkdir(path):
+    if not os.path.isdir(path):
+        try:
+            os.makedirs(path, exist_ok=True)
+        except FileExistsError:
+            try:
+                os.remove(path)
+                os.makedirs(path, exist_ok=True)
+            except:
+                pass
+        except:
+            pass
 
 
 def settings_json():
@@ -78,8 +101,12 @@ def settings_json():
     if not os.path.isfile("settings.json"):
         overwrite = True
     else:
-        with open("settings.json", "r", encoding="utf-8") as file:
-            data = json.load(file)
+        try:
+            with open("settings.json", "r", encoding="utf-8") as file:
+                data = json.load(file)
+        except (json.JSONDecodeError, FileNotFoundError):
+            data = {}
+            overwrite = True
         for key in settings:
             if key not in data:
                 overwrite = True
@@ -333,11 +360,11 @@ del check_system_language
 # get and save dank.tool.py
 
 if not os.path.isdir("__src__"):
-    os.mkdir("__src__")
+    safe_mkdir("__src__")
 if not os.path.isdir("__modules__"):
-    os.mkdir("__modules__")
+    safe_mkdir("__modules__")
 if not os.path.isdir("__local_modules__"):
-    os.mkdir("__local_modules__")
+    safe_mkdir("__local_modules__")
 
 if not OFFLINE_SRC and ONLINE_MODE:
     while True:
@@ -399,31 +426,6 @@ if ONLINE_MODE and WINDOWS:
 else:
     del dank_tool_discord_rpc
 
-# update counter
-
-
-def dank_tool_runs_counter():
-    fail_counter = 0
-    session = requests.Session()
-    while True:
-        if fail_counter >= 3:
-            break
-        try:
-            # for an upcoming stats feature
-            response = session.get("http://ipwho.is", timeout=3).json()
-            response = {"continent": response["continent"], "continent_code": response["continent_code"], "country": response["country"], "country_code": response["country_code"]}
-            session.post("https://dankware.alwaysdata.net/counter?id=dank.tool&hit=true", headers=headers, json=response, timeout=10)
-            break
-        except:
-            fail_counter += 1
-        time.sleep(60)
-    del globals()["dank_tool_runs_counter"]
-
-
-if ONLINE_MODE:
-    _executor.submit(dank_tool_runs_counter)
-else:
-    del dank_tool_runs_counter
 
 # chatroom user validator
 

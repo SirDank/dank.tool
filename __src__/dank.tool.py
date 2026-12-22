@@ -1428,13 +1428,13 @@ if __name__ == "__main__":
 
             match _choice["project"]:
                 case "Discord Server":
-                    os.system("start https://sirdank.github.io/dankware-website/discord")
+                    os.system("start https://dankware.alwaysdata.net/discord")
                     continue
                 case "Telegram Group":
-                    os.system("start https://sirdank.github.io/dankware-website/telegram")
+                    os.system("start https://dankware.alwaysdata.net/telegram")
                     continue
                 case "YouTube":
-                    os.system("start https://sirdank.github.io/dankware-website/youtube")
+                    os.system("start https://dankware.alwaysdata.net/youtube")
                     continue
                 case "Website":
                     os.system("start https://dankware.alwaysdata.net/")
