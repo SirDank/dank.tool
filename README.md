@@ -124,7 +124,7 @@
 - Generates the specified amount of IPs and scans the default Minecraft server port 25565 (java) / 19132 (bedrock)
 - IPs are crafted in such a way that it is unique and avoids IPs that aren't valid / local IPs / will not have mc servers hosted on them
 - Prints server info including IP, version, number of players online, latency in ms, host city, host org, host domain, server description (gamemode, map, motd on bedrock)
-- You automatically contribute to the minecraft [java](https://dankware.alwaysdata.net/minecraft-java-servers) and [bedrock](https://dankware.alwaysdata.net/minecraft-bedrock-servers) server lists by scanning!
+- You automatically contribute to the minecraft [java](https://dankware.alwaysdata.net/minecraft/java-server-list) and [bedrock](https://dankware.alwaysdata.net/minecraft/bedrock-server-list) server lists by scanning!
 - Server lists featured on [fmhy](https://fmhy.net/gaming-tools#minecraft-tools)
 
 ## ♦️ To Do ♦️
