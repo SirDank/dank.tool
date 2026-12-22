@@ -9,7 +9,12 @@ use std::path::Path;
 use crate::state::sha256_bytes;
 
 const REPO: &str = "SirDank/dank.tool";
-const UPDATE_PUBKEY_HEX: Option<&str> = option_env!("UPDATE_PUBKEY_HEX");
+const DEFAULT_UPDATE_PUBKEY_HEX: &str =
+    "4b8635ff195f40230bd9fab89fb866108d860e426840cb9fffc62a5101125ff7";
+const UPDATE_PUBKEY_HEX: Option<&str> = match option_env!("UPDATE_PUBKEY_HEX") {
+    Some(s) if !s.is_empty() => Some(s),
+    _ => Some(DEFAULT_UPDATE_PUBKEY_HEX),
+};
 
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
