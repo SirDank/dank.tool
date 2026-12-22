@@ -22,7 +22,7 @@ jobs:
       - name: Build release binary
         env:
           SENTRY_DSN: https://676e58fc2418f12e31b50d19ea15a427@o458165.ingest.us.sentry.io/4512646670516224
-          UPDATE_PUBKEY_HEX: ${{ secrets.UPDATE_PUBKEY_HEX }}
+          UPDATE_PUBKEY_HEX: 4b8635ff195f40230bd9fab89fb866108d860e426840cb9fffc62a5101125ff7
         run: cargo build --release
 
       - name: Upload PDB symbols to Sentry (optional)

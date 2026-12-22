@@ -74,11 +74,30 @@ fn scrub_sentry_text(s: &mut String, profile: &str, user: &str) {
     *s = redact_ipv4(s);
 }
 
+/// Returns a persisted random 128-bit hex install ID (no hardware ID, hostname, or PII)
+/// for Sentry Crash-Free Users.
+#[cfg(any(not(debug_assertions), test))]
+fn load_or_create_anon_id(data_dir: &std::path::Path) -> String {
+    let path = data_dir.join("anon_id");
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        let trimmed = raw.trim();
+        if trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return trimmed.to_ascii_lowercase();
+        }
+    }
+    let id = format!("{:032x}", rand::random::<u128>());
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, &id);
+    id
+}
+
 #[cfg(not(debug_assertions))]
 const DEFAULT_SENTRY_DSN: &str =
     "https://676e58fc2418f12e31b50d19ea15a427@o458165.ingest.us.sentry.io/4512646670516224";
 
-fn init_sentry() -> Option<sentry::ClientInitGuard> {
+fn init_sentry(data_dir: &std::path::Path) -> Option<sentry::ClientInitGuard> {
     #[cfg(not(debug_assertions))]
     {
         let dsn = option_env!("SENTRY_DSN")
@@ -89,6 +108,8 @@ fn init_sentry() -> Option<sentry::ClientInitGuard> {
         let mut opts = sentry::ClientOptions::default();
         opts.release = Some(format!("dank-tool@{}", env!("CARGO_PKG_VERSION")).into());
         opts.send_default_pii = false;
+        opts.auto_session_tracking = true;
+        opts.session_mode = sentry::SessionMode::Application;
         opts.before_send = Some(std::sync::Arc::new(move |mut event| {
             if let Some(ref mut msg) = event.message {
                 scrub_sentry_text(msg, &profile, &user);
@@ -107,10 +128,18 @@ fn init_sentry() -> Option<sentry::ClientInitGuard> {
             Some(event)
         }));
         let guard = sentry::init((dsn, opts));
+        let anon_id = load_or_create_anon_id(data_dir);
+        sentry::configure_scope(|scope| {
+            scope.set_user(Some(sentry::User {
+                id: Some(anon_id),
+                ..Default::default()
+            }));
+        });
         Some(guard)
     }
     #[cfg(debug_assertions)]
     {
+        let _ = data_dir;
         None
     }
 }
@@ -124,11 +153,11 @@ fn is_elevated_child(cli: &cli::Cli) -> bool {
 }
 
 fn main() -> Result<()> {
+    let data_dir = config::data_dir();
     // Sentry MUST initialize before constructing the Tokio runtime.
-    let _sentry = init_sentry();
+    let _sentry = init_sentry(&data_dir);
 
     infra::updater::cleanup_old_exe();
-    let data_dir = config::data_dir();
     let settings = config::load_settings(&data_dir);
     rust_i18n::set_locale(&settings.language);
 
@@ -450,6 +479,16 @@ mod tests {
         assert!(txt.contains("1.2.3.4:25565 | java | 26.4.1"));
         let json = format_scan_export("out.json", &[srv]).unwrap();
         assert!(json.contains("\"ip\": \"1.2.3.4\""));
+    }
+
+    #[test]
+    fn anon_id_persists_as_32_hex_chars() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = load_or_create_anon_id(dir.path());
+        assert_eq!(first.len(), 32);
+        assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
+        let second = load_or_create_anon_id(dir.path());
+        assert_eq!(first, second);
     }
 
     #[test]
