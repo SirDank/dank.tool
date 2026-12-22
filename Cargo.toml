@@ -1,0 +1,69 @@
+[package]
+name = "dank-tool"
+version = "4.0.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Windows software patcher platform and high-speed Minecraft server scanner"
+repository = "https://github.com/SirDank/dank.tool"
+license = "MIT"
+build = "build.rs"
+
+[[bin]]
+name = "dank-tool"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", features = ["derive"] }
+crossterm = "0.29"
+directories = "6"
+discord-rich-presence = "=1.1.0"
+ed25519-dalek = "3.0"
+futures-util = "0.3"
+hex = "0.4"
+maxminddb = "0.34"
+rand = "0.10"
+ratatui = "0.30"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy", "json", "stream"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+rust-i18n = "4.2"
+semver = "1"
+sentry = { version = "0.49", default-features = false, features = ["backtrace", "contexts", "debug-images", "panic", "release-health", "reqwest", "rustls", "tracing", "anyhow"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+socket2 = "0.6"
+sys-locale = "0.3"
+tachyonfx = { version = "0.25", default-features = false, features = ["std"] }
+tauri-winrt-notification = "0.8.1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "fs", "sync", "time", "io-util"] }
+tokio-util = "0.7"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_Networking_WinSock",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+static_vcruntime = "3.0"
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+debug = "line-tables-only"
+strip = "none"

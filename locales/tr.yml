@@ -1,0 +1,29 @@
+app.name: "dank-tool"
+app.already_running: "dank-tool zaten çalışıyor."
+app.elevated_ok: "Yükseltilmiş görev başarıyla tamamlandı."
+app.elevated_cancelled: "Yönetici istemi iptal edildi."
+
+menu.patchers: "Yamalayıcılar"
+menu.scanner: "MC Tarayıcı"
+menu.settings: "Ayarlar"
+
+status.patched: "Yamalandı"
+status.outdated: "Güncelleme mevcut"
+status.installed: "Kurulu"
+status.not_installed: "Kurulu değil"
+status.error: "Hata"
+
+action.apply: "Uygula"
+action.restore: "Geri yükle"
+action.refresh: "Yenile"
+action.update: "Güncelleme kontrol et"
+action.quit: "Çıkış"
+
+settings.language: "Dil"
+settings.discord_rpc: "Discord Rich Presence"
+settings.reduced_motion: "Azaltılmış hareket"
+settings.no_color: "Renkleri devre dışı bırak"
+
+update.available: "%{version} güncellemesi mevcut."
+update.up_to_date: "En güncel sürümü kullanıyorsunuz."
+update.portable_blocked: "Bu dizinde taşınabilir güncelleme devre dışı (salt okunur, Program Files veya OneDrive)."

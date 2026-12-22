@@ -1,0 +1,29 @@
+app.name: "dank-tool"
+app.already_running: "dank-tool läuft bereits."
+app.elevated_ok: "Erhöhte Aufgabe erfolgreich abgeschlossen."
+app.elevated_cancelled: "Administratorabfrage wurde abgebrochen."
+
+menu.patchers: "Patcher"
+menu.scanner: "MC-Scanner"
+menu.settings: "Einstellungen"
+
+status.patched: "Gepatcht"
+status.outdated: "Update verfügbar"
+status.installed: "Installiert"
+status.not_installed: "Nicht installiert"
+status.error: "Fehler"
+
+action.apply: "Anwenden"
+action.restore: "Wiederherstellen"
+action.refresh: "Aktualisieren"
+action.update: "Auf Update prüfen"
+action.quit: "Beenden"
+
+settings.language: "Sprache"
+settings.discord_rpc: "Discord Rich Presence"
+settings.reduced_motion: "Reduzierte Bewegung"
+settings.no_color: "Farben deaktivieren"
+
+update.available: "Update %{version} ist verfügbar."
+update.up_to_date: "Du nutzt die neueste Version."
+update.portable_blocked: "Portables Update ist in diesem Ordner deaktiviert (schreibgeschützt, Program Files oder OneDrive)."

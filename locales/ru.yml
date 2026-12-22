@@ -1,0 +1,29 @@
+app.name: "dank-tool"
+app.already_running: "dank-tool уже запущен."
+app.elevated_ok: "Задача с правами администратора выполнена."
+app.elevated_cancelled: "Запрос прав администратора отменён."
+
+menu.patchers: "Патчеры"
+menu.scanner: "Сканер MC"
+menu.settings: "Настройки"
+
+status.patched: "Применён"
+status.outdated: "Есть обновление"
+status.installed: "Установлен"
+status.not_installed: "Не установлен"
+status.error: "Ошибка"
+
+action.apply: "Применить"
+action.restore: "Восстановить"
+action.refresh: "Обновить"
+action.update: "Проверить обновление"
+action.quit: "Выход"
+
+settings.language: "Язык"
+settings.discord_rpc: "Discord Rich Presence"
+settings.reduced_motion: "Уменьшить анимацию"
+settings.no_color: "Отключить цвета"
+
+update.available: "Доступно обновление %{version}."
+update.up_to_date: "Установлена последняя версия."
+update.portable_blocked: "Портативное обновление отключено в этой папке (только чтение, Program Files или OneDrive)."
