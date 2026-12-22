@@ -1,0 +1,16 @@
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 10
+    ignore:
+      # Guard against malware typosquats; pin singular tauri-winrt-notification.
+      - dependency-name: "tauri-winrt-notifications"
+      - dependency-name: "tauri-win-rt-notification"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 5
