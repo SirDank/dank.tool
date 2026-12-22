@@ -1,0 +1,29 @@
+app.name: "dank-tool"
+app.already_running: "dank-tool is already running."
+app.elevated_ok: "Elevated task finished successfully."
+app.elevated_cancelled: "Administrator prompt was cancelled."
+
+menu.patchers: "Patchers"
+menu.scanner: "MC Scanner"
+menu.settings: "Settings"
+
+status.patched: "Patched"
+status.outdated: "Update available"
+status.installed: "Installed"
+status.not_installed: "Not installed"
+status.error: "Error"
+
+action.apply: "Apply"
+action.restore: "Restore"
+action.refresh: "Refresh"
+action.update: "Check Update"
+action.quit: "Quit"
+
+settings.language: "Language"
+settings.discord_rpc: "Discord Rich Presence"
+settings.reduced_motion: "Reduced Motion"
+settings.no_color: "Disable Colors"
+
+update.available: "Update %{version} is available."
+update.up_to_date: "You are running the latest version."
+update.portable_blocked: "Portable self-update is disabled in this directory (read-only, Program Files, or OneDrive)."

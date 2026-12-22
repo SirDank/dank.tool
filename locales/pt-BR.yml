@@ -1,0 +1,29 @@
+app.name: "dank-tool"
+app.already_running: "O dank-tool já está em execução."
+app.elevated_ok: "Tarefa elevada concluída com sucesso."
+app.elevated_cancelled: "A solicitação de administrador foi cancelada."
+
+menu.patchers: "Patchers"
+menu.scanner: "Scanner MC"
+menu.settings: "Configurações"
+
+status.patched: "Aplicado"
+status.outdated: "Atualização disponível"
+status.installed: "Instalado"
+status.not_installed: "Não instalado"
+status.error: "Erro"
+
+action.apply: "Aplicar"
+action.restore: "Restaurar"
+action.refresh: "Atualizar"
+action.update: "Verificar atualização"
+action.quit: "Sair"
+
+settings.language: "Idioma"
+settings.discord_rpc: "Discord Rich Presence"
+settings.reduced_motion: "Movimento reduzido"
+settings.no_color: "Desativar cores"
+
+update.available: "A atualização %{version} está disponível."
+update.up_to_date: "Você está na versão mais recente."
+update.portable_blocked: "A atualização portátil está desativada neste diretório (somente leitura, Program Files ou OneDrive)."
