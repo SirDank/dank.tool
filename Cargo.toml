@@ -36,7 +36,6 @@ sha2 = "0.11"
 socket2 = "0.6"
 sys-locale = "0.3"
 tachyonfx = { version = "0.25", default-features = false, features = ["std"] }
-tauri-winrt-notification = "0.8.1"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "fs", "sync", "time", "io-util"] }
@@ -55,6 +54,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.8.1"
 
 [build-dependencies]
 static_vcruntime = "3.0"

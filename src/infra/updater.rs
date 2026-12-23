@@ -6,9 +6,13 @@ use serde::Deserialize;
 use std::fs;
 use std::path::Path;
 
+use crate::infra::http::{fetch_bytes_limited, is_https_url, is_safe_asset_name};
 use crate::state::sha256_bytes;
 
 const REPO: &str = "SirDank/dank.tool";
+const MAX_SUMS_BYTES: usize = 64 * 1024;
+const MAX_SIG_BYTES: usize = 1024;
+const MAX_UPDATE_BYTES: usize = 150 * 1024 * 1024;
 const DEFAULT_UPDATE_PUBKEY_HEX: &str =
     "4b8635ff195f40230bd9fab89fb866108d860e426840cb9fffc62a5101125ff7";
 const UPDATE_PUBKEY_HEX: Option<&str> = match option_env!("UPDATE_PUBKEY_HEX") {
@@ -52,13 +56,8 @@ pub fn is_newer(current: &str, candidate: &str) -> Result<bool> {
 /// Checks GitHub Releases for a newer version than `CARGO_PKG_VERSION`.
 pub async fn check_for_update(client: &Client) -> Result<Option<UpdateInfo>> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let release: GhRelease = client
-        .get(url)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let raw = fetch_bytes_limited(client, &url, 2 * 1024 * 1024, true).await?;
+    let release: GhRelease = serde_json::from_slice(&raw).context("invalid GitHub release JSON")?;
     if !is_newer(env!("CARGO_PKG_VERSION"), &release.tag_name)? {
         return Ok(None);
     }
@@ -78,6 +77,17 @@ pub async fn check_for_update(client: &Client) -> Result<Option<UpdateInfo>> {
         find(&|n| n == "SHA256SUMS.txt").context("release missing SHA256SUMS.txt")?;
     let signature_url = find(&|n| n == "SHA256SUMS.txt.sig").map(|(_, u)| u);
 
+    if !is_safe_asset_name(&installer_name) || !is_safe_asset_name(&portable_name) {
+        bail!("release contains unsafe asset filename");
+    }
+    if !is_https_url(&installer_url)
+        || !is_https_url(&portable_url)
+        || !is_https_url(&checksums_url)
+        || signature_url.as_deref().is_some_and(|u| !is_https_url(u))
+    {
+        bail!("release contains non-HTTPS asset URL");
+    }
+
     Ok(Some(UpdateInfo {
         version: parse_version(&release.tag_name)?,
         installer_name,
@@ -95,7 +105,7 @@ pub fn find_checksum(sums_body: &str, asset_name: &str) -> Option<String> {
         let mut parts = line.split_whitespace();
         let hash = parts.next()?;
         let name = parts.next()?.trim_start_matches('*');
-        if name == asset_name && hash.len() == 64 {
+        if name == asset_name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             Some(hash.to_ascii_lowercase())
         } else {
             None
@@ -130,21 +140,17 @@ pub fn verify_sums_signature(sums_bytes: &[u8], sig_bytes: &[u8]) -> Result<()> 
 
 /// Portable Rename-Swap is disabled under Program Files, OneDrive-synced paths, or read-only dirs.
 pub fn is_portable_update_allowed(dir: &Path) -> bool {
-    let lower = dir.to_string_lossy().to_ascii_lowercase();
-    if lower.contains("\\program files") || lower.contains("\\onedrive") {
+    let normalized = dir
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('/', "\\");
+    if normalized.contains("\\program files") || normalized.contains("\\onedrive") {
         return false;
     }
-    let probe = dir.join(".dank_write_probe");
-    match fs::write(&probe, b"") {
-        Ok(()) => {
-            let _ = fs::remove_file(probe);
-            true
-        }
-        Err(_) => false,
-    }
+    tempfile::NamedTempFile::new_in(dir).is_ok()
 }
 
-/// Downloads, verifies (optional Ed25519 + mandatory SHA-256), and applies `info`.
+/// Downloads, verifies (mandatory Ed25519 + mandatory SHA-256), and applies `info`.
 /// Portable builds perform a same-volume Rename-Swap; installer builds launch setup `.exe`.
 pub async fn apply_update(client: &Client, info: &UpdateInfo, portable: bool) -> Result<String> {
     let exe_path = std::env::current_exe()?;
@@ -155,25 +161,13 @@ pub async fn apply_update(client: &Client, info: &UpdateInfo, portable: bool) ->
         bail!("portable self-update disabled in {}", exe_dir.display());
     }
 
-    let sums_bytes = client
-        .get(&info.checksums_url)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+    let sums_bytes = fetch_bytes_limited(client, &info.checksums_url, MAX_SUMS_BYTES, true).await?;
     if UPDATE_PUBKEY_HEX.is_some_and(|s| !s.is_empty()) {
         let sig_url = info
             .signature_url
             .as_deref()
             .context("release missing SHA256SUMS.txt.sig required by UPDATE_PUBKEY_HEX")?;
-        let sig_bytes = client
-            .get(sig_url)
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
+        let sig_bytes = fetch_bytes_limited(client, sig_url, MAX_SIG_BYTES, true).await?;
         verify_sums_signature(&sums_bytes, &sig_bytes)?;
     }
     let sums_text = std::str::from_utf8(&sums_bytes).context("SHA256SUMS.txt is not UTF-8")?;
@@ -183,28 +177,37 @@ pub async fn apply_update(client: &Client, info: &UpdateInfo, portable: bool) ->
     } else {
         (&info.installer_name, &info.installer_url)
     };
+    if !is_safe_asset_name(asset_name) {
+        bail!("unsafe update asset filename: {asset_name}");
+    }
     let expected = find_checksum(sums_text, asset_name)
         .with_context(|| format!("SHA256SUMS.txt missing entry for {asset_name}"))?;
-    let payload = client
-        .get(asset_url)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+    let payload = fetch_bytes_limited(client, asset_url, MAX_UPDATE_BYTES, true).await?;
     verify_sha256(&payload, &expected)?;
 
     if portable {
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&payload))
             .context("invalid portable update ZIP")?;
-        let mut entry = archive
+        let entry = archive
             .by_name("dank-tool.exe")
             .context("portable ZIP missing dank-tool.exe")?;
+        if entry.size() > MAX_UPDATE_BYTES as u64 {
+            bail!(
+                "portable binary exceeds size limit ({} bytes)",
+                entry.size()
+            );
+        }
         let mut new_bin = Vec::new();
-        std::io::Read::read_to_end(&mut entry, &mut new_bin)?;
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(entry, MAX_UPDATE_BYTES as u64 + 1),
+            &mut new_bin,
+        )?;
+        if new_bin.len() > MAX_UPDATE_BYTES {
+            bail!("portable binary exceeded size limit during extraction");
+        }
         let staged = exe_path.with_extension("exe.new");
         let backup = exe_path.with_extension("exe.old");
-        fs::write(&staged, &new_bin)?;
+        crate::state::atomic_write_bytes(&staged, &new_bin)?;
         if backup.exists() {
             let _ = fs::remove_file(&backup);
         }
@@ -219,7 +222,7 @@ pub async fn apply_update(client: &Client, info: &UpdateInfo, portable: bool) ->
         ))
     } else {
         let setup_path = std::env::temp_dir().join(asset_name);
-        fs::write(&setup_path, &payload)?;
+        crate::state::atomic_write_bytes(&setup_path, &payload)?;
         std::process::Command::new(&setup_path)
             .args(["/SILENT", "/NORESTART", "/CLOSEAPPLICATIONS"])
             .spawn()
@@ -255,6 +258,8 @@ mod tests {
             find_checksum(body, "dank-tool-setup-4.0.0.exe").as_deref(),
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         );
+        let bad = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  dank-tool-setup-4.0.0.exe\n";
+        assert!(find_checksum(bad, "dank-tool-setup-4.0.0.exe").is_none());
         assert!(verify_sha256(b"hello", &sha256_bytes(b"hello")).is_ok());
         assert!(verify_sha256(b"hello", "00").is_err());
     }
@@ -275,7 +280,7 @@ mod tests {
             r"C:\Program Files\dank-tool"
         )));
         assert!(!is_portable_update_allowed(Path::new(
-            r"C:\Users\u\OneDrive\dank-tool"
+            "C:/Users/u/OneDrive/dank-tool"
         )));
         let tmp = tempfile::tempdir().unwrap();
         assert!(is_portable_update_allowed(tmp.path()));

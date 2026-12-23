@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::config::atomic_write_json;
 
 const CACHE_TTL_SECS: i64 = 3600;
+const MAX_GITHUB_JSON_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedEntry {
@@ -44,7 +45,10 @@ pub async fn latest_commit_date(
     repo: &str,
 ) -> Result<Option<String>> {
     let now = Utc::now().timestamp();
-    let mut cache = load_cache(data_dir);
+    let dir_read = data_dir.to_path_buf();
+    let mut cache = tokio::task::spawn_blocking(move || load_cache(&dir_read))
+        .await
+        .unwrap_or_default();
     let key = format!("commit_v2:{repo}");
 
     if let Some(entry) = cache.entries.get(&key)
@@ -54,10 +58,9 @@ pub async fn latest_commit_date(
     }
 
     let url = format!("https://api.github.com/repos/{repo}/commits?per_page=1");
-    let resp = client.get(&url).send().await;
-    if let Ok(r) = resp
-        && r.status().is_success()
-        && let Ok(json) = r.json::<serde_json::Value>().await
+    if let Ok(bytes) =
+        crate::infra::http::fetch_bytes_limited(client, &url, MAX_GITHUB_JSON_BYTES, true).await
+        && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes)
         && let Some(date) = json[0]["commit"]["author"]["date"].as_str()
     {
         let day: String = date.chars().take(10).collect();
@@ -79,7 +82,8 @@ pub async fn latest_commit_date(
                 fetched_at: now,
             },
         );
-        let _ = atomic_write_json(&cache_path(data_dir), &cache);
+        let path = cache_path(data_dir);
+        let _ = tokio::task::spawn_blocking(move || atomic_write_json(&path, &cache)).await;
         return Ok(Some(value));
     }
 
