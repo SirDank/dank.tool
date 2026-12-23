@@ -53,7 +53,10 @@ pub fn generate_batch(count: usize, targeted: bool) -> Vec<Ipv4Addr> {
             .expect("valid v3 target weights")
     });
 
-    while seen.len() < count {
+    let max_attempts = count.saturating_mul(20).max(1000);
+    let mut attempts = 0usize;
+    while seen.len() < count && attempts < max_attempts {
+        attempts += 1;
         let ip = if let Some(ref d) = dist {
             let [a, b] = TARGET_PREFIXES[d.sample(&mut rng)].0;
             Ipv4Addr::new(a, b, rng.random(), rng.random())

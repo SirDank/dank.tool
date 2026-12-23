@@ -5,6 +5,16 @@ use super::{BoxFuture, Category, PatchContext, PatchReport, PatchStatus, Patcher
 
 const CLI_URL: &str =
     "https://github.com/Vencord/Installer/releases/latest/download/VencordInstallerCli.exe";
+const MAX_CLI_BYTES: usize = 30 * 1024 * 1024;
+
+fn parse_app_version(name: &str) -> Option<Vec<u64>> {
+    let rest = name.strip_prefix("app-")?;
+    if rest.is_empty() {
+        return None;
+    }
+    let parts: Option<Vec<u64>> = rest.split('.').map(|p| p.parse::<u64>().ok()).collect();
+    parts
+}
 
 pub static META: PatcherMeta = PatcherMeta {
     id: "vencord",
@@ -42,13 +52,13 @@ pub fn detect_discord_installs() -> Vec<DiscordInstall> {
         let Ok(entries) = std::fs::read_dir(&root) else {
             continue;
         };
-        let mut best: Option<(String, PathBuf)> = None;
+        let mut best: Option<(Vec<u64>, PathBuf)> = None;
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("app-") {
+            if let Some(ver) = parse_app_version(&name) {
                 let resources = entry.path().join("resources");
-                if resources.is_dir() && best.as_ref().is_none_or(|(b, _)| name > *b) {
-                    best = Some((name, resources));
+                if resources.is_dir() && best.as_ref().is_none_or(|(b, _)| ver > *b) {
+                    best = Some((ver, resources));
                 }
             }
         }
@@ -64,6 +74,7 @@ pub fn detect_discord_installs() -> Vec<DiscordInstall> {
     found
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn channel_process_name(channel: &str) -> &'static str {
     match channel {
         "ptb" => "DiscordPTB.exe",
@@ -88,19 +99,14 @@ pub fn build_cli_args(action: &str, install: &DiscordInstall) -> Vec<String> {
 }
 
 async fn ensure_cli(ctx: &PatchContext) -> Result<PathBuf> {
-    let dir = ctx.data_dir.join("tools");
-    std::fs::create_dir_all(&dir)?;
-    let exe = dir.join("VencordInstallerCli.exe");
+    let exe = ctx.data_dir.join("tools").join("VencordInstallerCli.exe");
     ctx.log("[vencord] fetching VencordInstallerCli.exe...");
-    let bytes = ctx
-        .client
-        .get(CLI_URL)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
-    std::fs::write(&exe, &bytes).with_context(|| format!("failed writing {}", exe.display()))?;
+    let bytes =
+        crate::infra::http::fetch_bytes_limited(&ctx.client, CLI_URL, MAX_CLI_BYTES, true).await?;
+    let write_exe = exe.clone();
+    tokio::task::spawn_blocking(move || crate::state::atomic_write_bytes(&write_exe, &bytes))
+        .await
+        .context("vencord CLI write panicked")??;
     Ok(exe)
 }
 
@@ -154,6 +160,7 @@ impl Patcher for VencordPatcher {
                     warnings: vec![],
                 });
             }
+            #[cfg(windows)]
             let proc_name = channel_process_name(target.channel);
             #[cfg(windows)]
             let was_running = super::is_process_running(proc_name).await;
@@ -225,6 +232,7 @@ impl Patcher for VencordPatcher {
             let Some(target) = installs.iter().find(|i| i.patched) else {
                 bail!("no patched Discord installation found");
             };
+            #[cfg(windows)]
             let proc_name = channel_process_name(target.channel);
             #[cfg(windows)]
             let was_running = super::is_process_running(proc_name).await;
@@ -237,13 +245,24 @@ impl Patcher for VencordPatcher {
             let oa_args = build_cli_args("uninstall-openasar", target);
             let mut oa_cmd = tokio::process::Command::new(&cli);
             oa_cmd.args(&oa_args);
-            let _ = super::run_child_with_timeout(
+            match super::run_child_with_timeout(
                 &mut oa_cmd,
                 std::time::Duration::from_secs(120),
                 "VencordInstallerCli uninstall OpenAsar",
                 Some(&ctx.log_tx),
             )
-            .await;
+            .await
+            {
+                Ok(st) if st.success() => {}
+                Ok(st) => {
+                    ctx.log(format!(
+                        "[vencord] WARN: uninstall-openasar exited with {st}"
+                    ));
+                }
+                Err(e) => {
+                    ctx.log(format!("[vencord] WARN: uninstall-openasar failed: {e}"));
+                }
+            }
 
             let args = build_cli_args("uninstall", target);
             let mut cmd = tokio::process::Command::new(&cli);
@@ -302,5 +321,11 @@ mod tests {
         assert_eq!(channel_process_name("ptb"), "DiscordPTB.exe");
         assert_eq!(channel_process_name("canary"), "DiscordCanary.exe");
         assert_eq!(channel_process_name("stable"), "Discord.exe");
+    }
+
+    #[test]
+    fn app_version_sorts_numerically() {
+        assert!(parse_app_version("app-1.0.10").unwrap() > parse_app_version("app-1.0.9").unwrap());
+        assert_eq!(parse_app_version("app-invalid"), None);
     }
 }

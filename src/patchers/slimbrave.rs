@@ -1,10 +1,11 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use super::{BoxFuture, Category, PatchContext, PatchReport, PatchStatus, Patcher, PatcherMeta};
 use crate::config::atomic_write_json;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const BRAVE_POLICY_KEY: &str = r"SOFTWARE\Policies\BraveSoftware\Brave";
 const DEFAULT_DOH_TEMPLATE: &str = "https://cloudflare-dns.com/dns-query";
 
@@ -525,24 +526,30 @@ fn pending_path(data_dir: &Path) -> PathBuf {
 
 /// Validates policy safety invariants before writing to HKLM.
 pub fn validate_policies(entries: &[PolicyEntry]) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
     let mut has_doh_templates = false;
     let mut doh_secure = false;
     for e in entries {
-        if e.name == "BraveShieldsDisabledForUrls" {
+        let key_lower = e.name.to_ascii_lowercase();
+        if !seen.insert(key_lower.clone()) {
+            bail!("duplicate policy key '{}' rejected", e.name);
+        }
+        if key_lower == "braveshieldsdisabledforurls" {
             bail!("refusing unsafe policy BraveShieldsDisabledForUrls");
         }
-        if e.name == "EnableDoNotTrack" {
+        if key_lower == "enabledonottrack" {
             bail!("refusing deprecated policy EnableDoNotTrack");
         }
-        if e.name == "DnsOverHttpsMode"
+        if key_lower == "dnsoverhttpsmode"
             && let PolicyValue::String(ref mode) = e.value
         {
-            if !matches!(mode.as_str(), "off" | "automatic" | "secure") {
+            let mode_lower = mode.to_ascii_lowercase();
+            if !matches!(mode_lower.as_str(), "off" | "automatic" | "secure") {
                 bail!("invalid DnsOverHttpsMode '{mode}' (allowed: off, automatic, secure)");
             }
-            doh_secure = mode == "secure";
+            doh_secure = mode_lower == "secure";
         }
-        if e.name == "DnsOverHttpsTemplates"
+        if key_lower == "dnsoverhttpstemplates"
             && let PolicyValue::String(ref t) = e.value
             && !t.trim().is_empty()
         {
@@ -604,6 +611,7 @@ fn set_policy_value(name: &str, value: &PolicyValue) -> Result<()> {
         bail!("RegCreateKeyExW failed for {name}: error {rc}");
     }
     let write_rc = match value {
+        // SAFETY: `hkey` is a valid opened key handle, `val_w` is NUL-terminated UTF-16, and `v` is 4 bytes.
         PolicyValue::Dword(v) => unsafe {
             RegSetValueExW(
                 hkey,
@@ -616,6 +624,7 @@ fn set_policy_value(name: &str, value: &PolicyValue) -> Result<()> {
         },
         PolicyValue::String(s) => {
             let s_w: Vec<u16> = OsStr::new(s).encode_wide().chain(Some(0)).collect();
+            // SAFETY: `hkey` is valid and both `val_w` and `s_w` are NUL-terminated UTF-16 buffers.
             unsafe {
                 RegSetValueExW(
                     hkey,
@@ -628,6 +637,7 @@ fn set_policy_value(name: &str, value: &PolicyValue) -> Result<()> {
             }
         }
     };
+    // SAFETY: `hkey` was returned by `RegCreateKeyExW` with rc == 0 and is closed once here.
     unsafe { RegCloseKey(hkey) };
     if write_rc != 0 {
         bail!("RegSetValueExW failed for {name}: error {write_rc}");
@@ -662,8 +672,14 @@ fn delete_policy_value(name: &str) -> Result<()> {
     {
         return Ok(());
     }
-    let _ = unsafe { RegDeleteValueW(hkey, val_w.as_ptr()) };
+    // SAFETY: `hkey` is a valid opened key handle and `val_w` is NUL-terminated UTF-16.
+    let del_rc = unsafe { RegDeleteValueW(hkey, val_w.as_ptr()) };
+    // SAFETY: `hkey` was opened by `RegOpenKeyExW` and is closed once here.
     unsafe { RegCloseKey(hkey) };
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    if del_rc != 0 && del_rc != ERROR_FILE_NOT_FOUND {
+        bail!("RegDeleteValueW failed for {name}: error {del_rc}");
+    }
     Ok(())
 }
 
@@ -719,12 +735,17 @@ impl Patcher for SlimBravePatcher {
         dry_run: bool,
     ) -> BoxFuture<'a, Result<PatchReport>> {
         Box::pin(async move {
-            let pending = pending_path(&ctx.data_dir);
-            let entries: Vec<PolicyEntry> = if pending.is_file() {
-                serde_json::from_slice(&std::fs::read(&pending)?)?
-            } else {
-                balanced_privacy_preset()
-            };
+            let data_dir = ctx.data_dir.clone();
+            let pending = pending_path(&data_dir);
+            let entries: Vec<PolicyEntry> = tokio::task::spawn_blocking(move || -> Result<_> {
+                if pending.is_file() {
+                    Ok(serde_json::from_slice(&std::fs::read(&pending)?)?)
+                } else {
+                    Ok(balanced_privacy_preset())
+                }
+            })
+            .await
+            .context("slimbrave read panicked")??;
             validate_policies(&entries)?;
 
             if dry_run {
@@ -742,54 +763,65 @@ impl Patcher for SlimBravePatcher {
 
             #[cfg(windows)]
             {
-                let dp = delta_path(&ctx.data_dir);
-                if !dp.is_file() {
-                    let mut all_keys: Vec<String> = CATALOG.iter().map(|o| o.key.into()).collect();
+                let entries_c = entries.clone();
+                let log_tx = ctx.log_tx.clone();
+                let pending_rm = pending_path(&data_dir);
+                let dp = delta_path(&data_dir);
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    if !dp.is_file() {
+                        let mut all_keys: Vec<String> =
+                            CATALOG.iter().map(|o| o.key.into()).collect();
+                        for extra in [
+                            "IncognitoModeAvailability",
+                            "DnsOverHttpsMode",
+                            "DnsOverHttpsTemplates",
+                        ] {
+                            all_keys.push(extra.into());
+                        }
+                        let deltas: Vec<DeltaRecord> = all_keys
+                            .into_iter()
+                            .map(|name| {
+                                let prev = query_existing_value(&name);
+                                DeltaRecord {
+                                    name,
+                                    existed: prev.is_some(),
+                                    previous: prev,
+                                }
+                            })
+                            .collect();
+                        atomic_write_json(&dp, &deltas)?;
+                    }
+
+                    // Write selected policies and remove any unselected catalog keys.
+                    let selected: std::collections::HashSet<String> = entries_c
+                        .iter()
+                        .map(|e| e.name.to_ascii_lowercase())
+                        .collect();
+                    for opt in CATALOG {
+                        if !selected.contains(&opt.key.to_ascii_lowercase()) {
+                            delete_policy_value(opt.key)?;
+                        }
+                    }
                     for extra in [
                         "IncognitoModeAvailability",
                         "DnsOverHttpsMode",
                         "DnsOverHttpsTemplates",
                     ] {
-                        all_keys.push(extra.into());
+                        if !selected.contains(&extra.to_ascii_lowercase()) {
+                            delete_policy_value(extra)?;
+                        }
                     }
-                    let deltas: Vec<DeltaRecord> = all_keys
-                        .into_iter()
-                        .map(|name| {
-                            let prev = query_existing_value(&name);
-                            DeltaRecord {
-                                name,
-                                existed: prev.is_some(),
-                                previous: prev,
-                            }
-                        })
-                        .collect();
-                    atomic_write_json(&dp, &deltas)?;
-                }
-
-                // Write selected policies and remove any unselected catalog keys.
-                let selected: std::collections::HashSet<&str> =
-                    entries.iter().map(|e| e.name.as_str()).collect();
-                for opt in CATALOG {
-                    if !selected.contains(opt.key) {
-                        delete_policy_value(opt.key)?;
+                    for entry in &entries_c {
+                        set_policy_value(&entry.name, &entry.value)?;
+                        let _ = log_tx.try_send(format!("[slimbrave] set {}", entry.name));
                     }
-                }
-                for extra in [
-                    "IncognitoModeAvailability",
-                    "DnsOverHttpsMode",
-                    "DnsOverHttpsTemplates",
-                ] {
-                    if !selected.contains(extra) {
-                        delete_policy_value(extra)?;
+                    if pending_rm.is_file() {
+                        let _ = std::fs::remove_file(pending_rm);
                     }
-                }
-                for entry in &entries {
-                    set_policy_value(&entry.name, &entry.value)?;
-                    ctx.log(format!("[slimbrave] set {}", entry.name));
-                }
-                if pending.is_file() {
-                    let _ = std::fs::remove_file(pending);
-                }
+                    Ok(())
+                })
+                .await
+                .context("slimbrave apply panicked")??;
             }
             Ok(PatchReport {
                 summary: format!("Applied {} Brave policies (exact delta saved)", entries.len()),
@@ -807,26 +839,30 @@ impl Patcher for SlimBravePatcher {
                 bail!("Restoring Brave HKLM policies requires administrator privileges");
             }
             let dp = delta_path(&ctx.data_dir);
-            if !dp.is_file() {
-                bail!("no SlimBrave delta backup found at {}", dp.display());
-            }
-            let deltas: Vec<DeltaRecord> = serde_json::from_slice(&std::fs::read(&dp)?)?;
-
-            #[cfg(windows)]
-            for rec in &deltas {
-                if rec.existed
-                    && let Some(ref prev) = rec.previous
-                {
-                    set_policy_value(&rec.name, prev)?;
-                } else {
-                    delete_policy_value(&rec.name)?;
+            let count = tokio::task::spawn_blocking(move || -> Result<usize> {
+                if !dp.is_file() {
+                    bail!("no SlimBrave delta backup found at {}", dp.display());
                 }
-            }
-            std::fs::remove_file(&dp)?;
+                let deltas: Vec<DeltaRecord> = serde_json::from_slice(&std::fs::read(&dp)?)?;
+
+                #[cfg(windows)]
+                for rec in &deltas {
+                    if rec.existed
+                        && let Some(ref prev) = rec.previous
+                    {
+                        set_policy_value(&rec.name, prev)?;
+                    } else {
+                        delete_policy_value(&rec.name)?;
+                    }
+                }
+                std::fs::remove_file(&dp)?;
+                Ok(deltas.len())
+            })
+            .await
+            .context("slimbrave restore panicked")??;
             Ok(PatchReport {
                 summary: format!(
-                    "Reverted {} owned Brave policies (other policies untouched)",
-                    deltas.len()
+                    "Reverted {count} owned Brave policies (other policies untouched)"
                 ),
                 warnings: vec![],
             })
@@ -899,5 +935,50 @@ mod tests {
         );
         assert!(SlimBraveState::clear().to_entries().is_empty());
         assert!(validate_policies(&SlimBraveState::max_privacy().to_entries()).is_ok());
+    }
+
+    #[test]
+    fn validate_policies_blocks_case_bypass_and_duplicates() {
+        assert!(
+            validate_policies(&[PolicyEntry {
+                name: "braveshieldsdisabledforurls".into(),
+                value: PolicyValue::String("[]".into()),
+            }])
+            .is_err()
+        );
+        assert!(
+            validate_policies(&[PolicyEntry {
+                name: "enabledonottrack".into(),
+                value: PolicyValue::Dword(1),
+            }])
+            .is_err()
+        );
+        assert!(
+            validate_policies(&[PolicyEntry {
+                name: "dnsoverhttpsmode".into(),
+                value: PolicyValue::String("CUSTOM".into()),
+            }])
+            .is_err()
+        );
+        assert!(
+            validate_policies(&[
+                PolicyEntry {
+                    name: "MetricsReportingEnabled".into(),
+                    value: PolicyValue::Dword(0),
+                },
+                PolicyEntry {
+                    name: "metricsreportingenabled".into(),
+                    value: PolicyValue::Dword(1),
+                },
+            ])
+            .is_err()
+        );
+        assert!(
+            validate_policies(&[PolicyEntry {
+                name: "DNSOVERHTTPSMODE".into(),
+                value: PolicyValue::String("SECURE".into()),
+            }])
+            .is_err()
+        );
     }
 }

@@ -11,7 +11,8 @@ pub struct ServerDb {
 /// Uses `DELETE` journal on network/OneDrive paths to avoid WAL locking corruption.
 pub fn preferred_journal_mode(path: &Path) -> &'static str {
     let s = path.to_string_lossy().to_ascii_lowercase();
-    if s.starts_with(r"\\") || s.contains("\\onedrive") {
+    let norm = s.replace('/', "\\");
+    if norm.starts_with(r"\\") || norm.contains("\\onedrive") {
         "DELETE"
     } else {
         "WAL"
@@ -109,18 +110,14 @@ impl ServerDb {
         search: &str,
         limit: usize,
     ) -> Result<Vec<McServer>> {
-        let ed = edition.map(Edition::as_str).unwrap_or("");
-        let pattern = format!("%{}%", search.trim());
-        let mut stmt = self.conn.prepare(
-            "SELECT ip, port, edition, version, players_online, players_max, latency_ms, motd,
-                    gamemode, map_name, country, city, org, domain, last_checked
-             FROM minecraft_servers
-             WHERE (?1 = '' OR edition = ?1)
-               AND (?2 = '%%' OR ip LIKE ?2 OR motd LIKE ?2 OR version LIKE ?2 OR org LIKE ?2)
-             ORDER BY last_checked DESC
-             LIMIT ?3",
-        )?;
-        let rows = stmt.query_map(params![ed, pattern, limit as i64], |r| {
+        let trimmed = search.trim();
+        let escaped = trimmed
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let has_search = !trimmed.is_empty();
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<McServer> {
             let ed_s: String = r.get(2)?;
             Ok(McServer {
                 ip: r.get(0)?,
@@ -143,13 +140,65 @@ impl ServerDb {
                 domain: r.get(13)?,
                 discovered_at: r.get(14)?,
             })
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        };
+        let lim = limit as i64;
+        let collected = match (edition, has_search) {
+            (Some(ed), false) => {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT ip, port, edition, version, players_online, players_max, latency_ms, motd,
+                            gamemode, map_name, country, city, org, domain, last_checked
+                     FROM minecraft_servers
+                     WHERE edition = ?1
+                     ORDER BY last_checked DESC
+                     LIMIT ?2",
+                )?;
+                stmt.query_map(params![ed.as_str(), lim], map_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            }
+            (Some(ed), true) => {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT ip, port, edition, version, players_online, players_max, latency_ms, motd,
+                            gamemode, map_name, country, city, org, domain, last_checked
+                     FROM minecraft_servers
+                     WHERE edition = ?1
+                       AND (ip LIKE ?2 ESCAPE '\\' OR motd LIKE ?2 ESCAPE '\\' OR version LIKE ?2 ESCAPE '\\' OR org LIKE ?2 ESCAPE '\\')
+                     ORDER BY last_checked DESC
+                     LIMIT ?3",
+                )?;
+                stmt.query_map(params![ed.as_str(), pattern, lim], map_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            }
+            (None, false) => {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT ip, port, edition, version, players_online, players_max, latency_ms, motd,
+                            gamemode, map_name, country, city, org, domain, last_checked
+                     FROM minecraft_servers
+                     ORDER BY last_checked DESC
+                     LIMIT ?1",
+                )?;
+                stmt.query_map(params![lim], map_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            }
+            (None, true) => {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT ip, port, edition, version, players_online, players_max, latency_ms, motd,
+                            gamemode, map_name, country, city, org, domain, last_checked
+                     FROM minecraft_servers
+                     WHERE ip LIKE ?1 ESCAPE '\\' OR motd LIKE ?1 ESCAPE '\\' OR version LIKE ?1 ESCAPE '\\' OR org LIKE ?1 ESCAPE '\\'
+                     ORDER BY last_checked DESC
+                     LIMIT ?2",
+                )?;
+                stmt.query_map(params![pattern, lim], map_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            }
+        };
+        Ok(collected)
     }
 
-    pub fn checkpoint(&self) {
-        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    pub fn checkpoint(&self) -> Result<()> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
     }
 }
 
@@ -199,6 +248,16 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+        assert_eq!(
+            preferred_journal_mode(Path::new("/home/u/OneDrive/data/db.sqlite")),
+            "DELETE"
+        );
+        assert_eq!(
+            db.query_recent(Some(Edition::Java), "100%", 10)
+                .unwrap()
+                .len(),
+            0
         );
         assert_eq!(
             db.query_recent(Some(Edition::Bedrock), "", 10)
