@@ -153,11 +153,7 @@ except Exception:
         webbrowser.open(setup_url)
     sys.exit("Failed to save installer!")
 
-try:
-    input(clr(f"\n  > Press [ENTER] to install {tag} (dank-tool)... "))
-except EOFError:
-    pass
-
+print(clr(f"\n  - Launching {tag} installer (dank-tool)..."))
 subprocess.Popen([os.path.abspath(installer_name)])
 # Kill legacy v3 process name so Inno Setup can replace {app}\dank.tool.exe -> dank-tool.exe cleanly.
 subprocess.run(["taskkill", "/f", "/t", "/im", "dank.tool.exe"], check=False)
