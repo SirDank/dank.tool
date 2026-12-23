@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Changed
+- Legacy v3→v4 updater (`__src__/updater.py`) now auto-launches the verified installer without an `[ENTER]` prompt.
+- Updated `zip` to `9.10.0` (handling `entry.name()` returning `Result`) and `windows-sys` to `0.101.0`; upgraded workflow actions (`actions/checkout@v7`, `actions/attest-build-provenance@v4`, `softprops/action-gh-release@v3`).
+- CI workflow now uploads `target/release/dank-tool.exe` as the `dank-tool-windows-x86_64` artifact (7-day retention).
+
+### Fixed
+- Fixed `NameError: name 'urllib' is not defined` in the legacy v3→v4 updater by flattening helpers for `v3`'s `exec()` scope inside `dank_tool_installer()`.
+- Fixed the legacy v3→v4 updater terminating its own spawned installer by launching via `os.startfile(...)` and removing `/t` from `taskkill`.
+
 ## [4.0.0] - 2026-12-22
 
 ### Added
