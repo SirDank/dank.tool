@@ -3,7 +3,7 @@
 ## Supported Versions
 | Version | Supported |
 | --- | --- |
-| 4.x | Yes (active development on `v4`) |
+| 4.x | Yes (active development on `main`) |
 | 3.2.9 | Maintenance bridge only (`v3` / `legacy-v3`) |
 
 ## Reporting a Vulnerability

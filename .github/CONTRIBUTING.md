@@ -6,7 +6,7 @@
 - Inno Setup 7.1.1 (`winget install --id JRSoftware.InnoSetup.7`) for installer builds
 
 ## Branches
-- Develop v4 changes on `v4` (do not target `v3` or tag `legacy-v3`).
+- Develop v4 changes on `main` (do not target `v3` or tag `legacy-v3`).
 - `main` serves the live v3.2.9 update bridge until v4.0.0 release cutover.
 
 ## Local Checks

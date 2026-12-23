@@ -3,7 +3,7 @@
 See [PROJECT.md](PROJECT.md) for toolchain paths, verified Windows/crate guardrails, and upstream patcher invariants.
 
 ## Rules
-- Branch discipline: develop v4 on `v4`. Leave `main` and `v3` (`legacy-v3`) untouched until v4.0.0 release cutover.
+- Branch discipline: develop v4 on `main`. Leave `v3` (`legacy-v3`) untouched as the legacy Python archive.
 - Never reverse-engineer commercial licensing, write cracks, or bundle crack binaries. NetLimiter Pro and Sublime Text are dropped.
 - Security: pin singular `tauri-winrt-notification` (never plural). Keep `panic = "unwind"` in `[profile.release]`. Disable `sentry` default features. Scrub usernames/paths/IPs before sending Sentry events.
 - Minimal code (Honey): stdlib/native-first, edit before adding, no speculative abstractions.
