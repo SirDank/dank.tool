@@ -5,6 +5,7 @@ use super::{BoxFuture, Category, PatchContext, PatchReport, PatchStatus, Patcher
 
 const MAS_AIO_URL: &str = "https://raw.githubusercontent.com/massgravel/Microsoft-Activation-Scripts/master/MAS/All-In-One-Version-KL/MAS_AIO.cmd";
 const MIN_MAS_BYTES: usize = 50_000;
+const MAX_MAS_BYTES: usize = 5 * 1024 * 1024;
 
 pub static META: PatcherMeta = PatcherMeta {
     id: "mas",
@@ -17,18 +18,32 @@ pub static META: PatcherMeta = PatcherMeta {
     supports_restore: false,
 };
 
+/// Validates that a script path is safe to pass through `cmd.exe /c call "..."`.
+fn ensure_safe_cmd_path(cmd_path: &Path) -> Result<String> {
+    let raw = cmd_path.to_string_lossy().into_owned();
+    if raw.is_empty()
+        || raw.chars().any(|c| {
+            matches!(
+                c,
+                '"' | '%' | '!' | '&' | '|' | '<' | '>' | '^' | '\r' | '\n'
+            )
+        })
+    {
+        bail!("unsafe characters in MAS script path: {raw}");
+    }
+    Ok(raw)
+}
+
 /// Live-fetches `MAS_AIO.cmd` directly (no PowerShell wrapper window).
 /// Writes raw bytes verbatim so CRLF line endings and the trailing empty line stay intact.
 pub async fn fetch_mas_cmd(client: &reqwest::Client, data_dir: &Path) -> Result<PathBuf> {
-    let bytes = client
-        .get(MAS_AIO_URL)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+    let bytes =
+        crate::infra::http::fetch_bytes_limited(client, MAS_AIO_URL, MAX_MAS_BYTES, true).await?;
     let text = std::str::from_utf8(&bytes).unwrap_or("");
+    let has_crlf = bytes.windows(2).any(|w| w == b"\r\n");
     if bytes.len() < MIN_MAS_BYTES
+        || !has_crlf
+        || !bytes.ends_with(b"\n")
         || (!text.contains("Microsoft_Activation_Scripts") && !text.contains("@set masver="))
     {
         bail!(
@@ -36,18 +51,20 @@ pub async fn fetch_mas_cmd(client: &reqwest::Client, data_dir: &Path) -> Result<
             bytes.len()
         );
     }
-    let dir = data_dir.join("tools").join("mas");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join("MAS_AIO.cmd");
-    std::fs::write(&path, &bytes).with_context(|| format!("failed writing {}", path.display()))?;
+    let path = data_dir.join("tools").join("mas").join("MAS_AIO.cmd");
+    let write_path = path.clone();
+    tokio::task::spawn_blocking(move || crate::state::atomic_write_bytes(&write_path, &bytes))
+        .await
+        .context("MAS write panicked")??;
     Ok(path)
 }
 
 /// Runs a fetched `MAS_AIO.cmd` in the current elevated console (used inline by CLI and
 /// suspended-TUI mode).
 pub fn run_mas_inline(cmd_path: &Path) -> Result<()> {
+    let safe_path = ensure_safe_cmd_path(cmd_path)?;
     let status = std::process::Command::new("cmd.exe")
-        .args(["/c", &cmd_path.to_string_lossy()])
+        .args(["/c", "call", &safe_path])
         .status()
         .with_context(|| format!("failed running {}", cmd_path.display()))?;
     if !status.success() {
@@ -58,7 +75,8 @@ pub fn run_mas_inline(cmd_path: &Path) -> Result<()> {
 
 /// Launches `MAS_AIO.cmd` in a single elevated `cmd.exe` window (no PowerShell wrapper).
 pub fn run_mas_elevated_window(cmd_path: &Path) -> Result<()> {
-    let params = format!("/c call \"{}\"", cmd_path.display());
+    let safe_path = ensure_safe_cmd_path(cmd_path)?;
+    let params = format!("/c call \"{safe_path}\"");
     match crate::elevation::run_elevated_and_wait(Path::new("cmd.exe"), &params) {
         Ok(0) => Ok(()),
         Ok(code) => bail!("MAS exited with code {code}"),

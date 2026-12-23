@@ -7,6 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 pub const MAX_SLP_BYTES: usize = 1024 * 1024;
+pub const MAX_NETHERNET_BYTES: usize = 64 * 1024;
 pub const JAVA_PROTO_CURRENT: i32 = 779; // 26.4.1
 pub const JAVA_PROTO_LEGACY: i32 = 47; // 1.8 fallback
 pub const RAKNET_MAGIC: [u8; 16] = [
@@ -94,7 +95,7 @@ pub fn strip_motd(raw: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub fn encode_varint(mut value: i32, out: &mut Vec<u8>) {
+pub fn encode_varint(value: i32, out: &mut Vec<u8>) {
     let mut v = value as u32;
     loop {
         let mut temp = (v & 0x7f) as u8;
@@ -107,8 +108,6 @@ pub fn encode_varint(mut value: i32, out: &mut Vec<u8>) {
             break;
         }
     }
-    value = 0;
-    let _ = value;
 }
 
 pub fn decode_varint(buf: &[u8]) -> Result<(i32, usize)> {
@@ -128,17 +127,38 @@ pub fn decode_varint(buf: &[u8]) -> Result<(i32, usize)> {
 }
 
 pub fn build_java_handshake_and_status(host: &str, port: u16, proto: i32) -> Vec<u8> {
-    let mut body = Vec::with_capacity(host.len() + 16);
-    encode_varint(0x00, &mut body); // Handshake
-    encode_varint(proto, &mut body);
-    encode_varint(host.len() as i32, &mut body);
-    body.extend_from_slice(host.as_bytes());
-    body.extend_from_slice(&port.to_be_bytes());
-    encode_varint(1, &mut body); // Next state: status
-
-    let mut frame = Vec::with_capacity(body.len() + 8);
-    encode_varint(body.len() as i32, &mut frame);
-    frame.extend_from_slice(&body);
+    let mut len_buf = [0u8; 5];
+    let varint_len = |v: i32, tmp: &mut [u8; 5]| -> usize {
+        let mut x = v as u32;
+        let mut n = 0;
+        loop {
+            let mut b = (x & 0x7f) as u8;
+            x >>= 7;
+            if x != 0 {
+                b |= 0x80;
+            }
+            tmp[n] = b;
+            n += 1;
+            if x == 0 {
+                break n;
+            }
+        }
+    };
+    let body_len = varint_len(0x00, &mut len_buf)
+        + varint_len(proto, &mut len_buf)
+        + varint_len(host.len() as i32, &mut len_buf)
+        + host.len()
+        + 2
+        + varint_len(1, &mut len_buf);
+    let prefix_len = varint_len(body_len as i32, &mut len_buf);
+    let mut frame = Vec::with_capacity(prefix_len + body_len + 2);
+    frame.extend_from_slice(&len_buf[..prefix_len]);
+    encode_varint(0x00, &mut frame); // Handshake
+    encode_varint(proto, &mut frame);
+    encode_varint(host.len() as i32, &mut frame);
+    frame.extend_from_slice(host.as_bytes());
+    frame.extend_from_slice(&port.to_be_bytes());
+    encode_varint(1, &mut frame); // Next state: status
     frame.extend_from_slice(&[0x01, 0x00]); // Status request
     frame
 }
@@ -202,88 +222,114 @@ pub fn parse_java_json(ip: &str, port: u16, json_str: &str, latency_ms: i64) -> 
     })
 }
 
+enum JavaProbeOutcome {
+    Found(Box<McServer>),
+    ConnectFailed,
+    ProtocolFailed,
+}
+
 async fn ping_java_once(
     ip: Ipv4Addr,
     port: u16,
     proto: i32,
     connect_timeout: Duration,
     read_timeout: Duration,
-) -> Option<McServer> {
+) -> JavaProbeOutcome {
     let start = Instant::now();
     let addr = SocketAddrV4::new(ip, port);
-    let mut stream = tokio::time::timeout(connect_timeout, TcpStream::connect(addr))
-        .await
-        .ok()?
-        .ok()?;
+    let mut stream = match tokio::time::timeout(connect_timeout, TcpStream::connect(addr)).await {
+        Ok(Ok(s)) => s,
+        _ => return JavaProbeOutcome::ConnectFailed,
+    };
     let _ = stream.set_nodelay(true);
     let sock_ref = socket2::SockRef::from(&stream);
     let _ = sock_ref.set_linger(Some(Duration::ZERO));
 
     let ip_str = ip.to_string();
     let req = build_java_handshake_and_status(&ip_str, port, proto);
-    tokio::time::timeout(read_timeout, stream.write_all(&req))
-        .await
-        .ok()?
-        .ok()?;
+    match tokio::time::timeout(read_timeout, stream.write_all(&req)).await {
+        Ok(Ok(())) => {}
+        _ => return JavaProbeOutcome::ConnectFailed,
+    }
 
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
     loop {
         if buf.len() > MAX_SLP_BYTES {
-            return None;
+            return JavaProbeOutcome::ProtocolFailed;
         }
-        let n = tokio::time::timeout(read_timeout, stream.read(&mut chunk))
-            .await
-            .ok()?
-            .ok()?;
-        if n == 0 {
-            return None;
-        }
+        let n = match tokio::time::timeout(read_timeout, stream.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => return JavaProbeOutcome::ProtocolFailed,
+        };
         buf.extend_from_slice(&chunk[..n]);
         if let Ok((pkt_len, len_off)) = decode_varint(&buf) {
             if pkt_len <= 0 || pkt_len as usize > MAX_SLP_BYTES {
-                return None;
+                return JavaProbeOutcome::ProtocolFailed;
             }
-            if buf.len() >= len_off + pkt_len as usize {
-                let (pkt_id, id_off) = decode_varint(&buf[len_off..]).ok()?;
+            let Some(pkt_end) = len_off.checked_add(pkt_len as usize) else {
+                return JavaProbeOutcome::ProtocolFailed;
+            };
+            if buf.len() >= pkt_end {
+                let Ok((pkt_id, id_off)) = decode_varint(&buf[len_off..]) else {
+                    return JavaProbeOutcome::ProtocolFailed;
+                };
                 if pkt_id != 0x00 {
-                    return None;
+                    return JavaProbeOutcome::ProtocolFailed;
                 }
-                let json_start = len_off + id_off;
-                let (json_len, jlen_off) = decode_varint(&buf[json_start..]).ok()?;
+                let Some(json_start) = len_off.checked_add(id_off) else {
+                    return JavaProbeOutcome::ProtocolFailed;
+                };
+                let Ok((json_len, jlen_off)) = decode_varint(&buf[json_start..]) else {
+                    return JavaProbeOutcome::ProtocolFailed;
+                };
                 if json_len < 0 || json_len as usize > MAX_SLP_BYTES {
-                    return None;
+                    return JavaProbeOutcome::ProtocolFailed;
                 }
-                let s = json_start + jlen_off;
-                let e = s + json_len as usize;
+                let Some(s) = json_start.checked_add(jlen_off) else {
+                    return JavaProbeOutcome::ProtocolFailed;
+                };
+                let Some(e) = s.checked_add(json_len as usize) else {
+                    return JavaProbeOutcome::ProtocolFailed;
+                };
                 if e > buf.len() {
-                    return None;
+                    return JavaProbeOutcome::ProtocolFailed;
                 }
-                let json_str = std::str::from_utf8(&buf[s..e]).ok()?;
-                return parse_java_json(
+                let Ok(json_str) = std::str::from_utf8(&buf[s..e]) else {
+                    return JavaProbeOutcome::ProtocolFailed;
+                };
+                return match parse_java_json(
                     &ip_str,
                     port,
                     json_str,
                     start.elapsed().as_millis() as i64,
-                );
+                ) {
+                    Some(srv) => JavaProbeOutcome::Found(Box::new(srv)),
+                    None => JavaProbeOutcome::ProtocolFailed,
+                };
             }
         }
     }
 }
 
-/// Single-connect Java SLP probe sending protocol 779 (26.4.1), falling back to 47 on failure.
+/// Single-connect Java SLP probe sending protocol 779 (26.4.1), falling back to 47 on protocol failure.
+/// Skips the legacy fallback if the initial TCP connect failed or timed out.
 pub async fn ping_java(
     ip: Ipv4Addr,
     port: u16,
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> Option<McServer> {
-    if let Some(s) =
-        ping_java_once(ip, port, JAVA_PROTO_CURRENT, connect_timeout, read_timeout).await
-    {
-        return Some(s);
+    match ping_java_once(ip, port, JAVA_PROTO_CURRENT, connect_timeout, read_timeout).await {
+        JavaProbeOutcome::Found(s) => Some(*s),
+        JavaProbeOutcome::ConnectFailed => None,
+        JavaProbeOutcome::ProtocolFailed => {
+            match ping_java_once(ip, port, JAVA_PROTO_LEGACY, connect_timeout, read_timeout).await {
+                JavaProbeOutcome::Found(s) => Some(*s),
+                _ => None,
+            }
+        }
     }
-    ping_java_once(ip, port, JAVA_PROTO_LEGACY, connect_timeout, read_timeout).await
 }
 
 /// Builds a 33-byte BIG-endian RakNet Unconnected Ping (`0x01`).
@@ -367,21 +413,40 @@ pub async fn probe_nethernet(
 ) -> Option<McServer> {
     let start = Instant::now();
     let url = format!("http://{ip}:{port}/v1/join");
-    let resp = tokio::time::timeout(Duration::from_millis(1500), client.get(&url).send())
+    let mut resp = tokio::time::timeout(Duration::from_millis(1500), client.get(&url).send())
         .await
         .ok()?
         .ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let body = tokio::time::timeout(Duration::from_millis(1500), resp.text())
+    if resp
+        .content_length()
+        .is_some_and(|l| l > MAX_NETHERNET_BYTES as u64)
+    {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(1024);
+    let read_fut = async {
+        while let Some(chunk) = resp.chunk().await.ok()? {
+            if raw.len().saturating_add(chunk.len()) > MAX_NETHERNET_BYTES {
+                return None;
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        Some(())
+    };
+    tokio::time::timeout(Duration::from_millis(1500), read_fut)
         .await
-        .ok()?
-        .ok()?;
+        .ok()??;
+    let body = std::str::from_utf8(&raw).ok()?;
     if body.trim().is_empty() {
         return None; // HTTP 200 Content-Length: 0 ("Waiting for Minecraft services...")
     }
-    let data: Value = serde_json::from_str(&body).ok()?;
+    let data: Value = serde_json::from_str(body).ok()?;
+    if !data.is_object() {
+        return None;
+    }
     let motd = data.get("name").and_then(Value::as_str).unwrap_or("");
     let version = data
         .get("version")
@@ -420,6 +485,7 @@ pub fn disable_udp_resets(sock: &std::net::UdpSocket) {
     for ioctl in [SIO_UDP_CONNRESET, SIO_UDP_NETRESET] {
         let mut enable: i32 = 0;
         let mut bytes_returned: u32 = 0;
+        // SAFETY: `sock` is a valid live UDP socket and `enable` / `bytes_returned` point to valid 4-byte stack locals.
         unsafe {
             let _ = WSAIoctl(
                 sock.as_raw_socket() as usize,

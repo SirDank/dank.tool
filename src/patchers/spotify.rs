@@ -7,6 +7,10 @@ use super::{BoxFuture, Category, PatchContext, PatchReport, PatchStatus, Patcher
 const SPOTX_RAW_URL: &str =
     "https://raw.githubusercontent.com/SpotX-Official/SpotX/refs/heads/main/run.ps1";
 const MIN_SPOTX_BYTES: usize = 10_000; // rejects 1.3 KB retry stub
+const MAX_SPOTX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SPICETIFY_ZIP_BYTES: usize = 50 * 1024 * 1024;
+const MAX_MARKETPLACE_ZIP_BYTES: usize = 30 * 1024 * 1024;
+const MAX_EXTRACTED_BYTES: u64 = 128 * 1024 * 1024;
 
 pub static META: PatcherMeta = PatcherMeta {
     id: "spotify",
@@ -46,7 +50,7 @@ pub fn restore_spotx_baks(dir: &Path) -> Result<usize> {
         ("chrome_elf.dll.bak", "chrome_elf.dll"),
         ("Spotify.dll.bak", "Spotify.dll"),
         ("Spotify.bak", "Spotify.exe"),
-        (r"Apps\xpui.bak", r"Apps\xpui.spa"),
+        ("Apps/xpui.bak", "Apps/xpui.spa"),
     ];
     let mut restored = 0usize;
     for (bak_rel, orig_rel) in pairs {
@@ -66,14 +70,15 @@ async fn install_spicetify_zip(ctx: &PatchContext) -> Result<String> {
         bail!("LOCALAPPDATA is not set");
     };
     let install_dir = bin_path.parent().context("invalid spicetify dir")?;
-    let release: GhRelease = ctx
-        .client
-        .get("https://api.github.com/repos/spicetify/cli/releases/latest")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let rel_bytes = crate::infra::http::fetch_bytes_limited(
+        &ctx.client,
+        "https://api.github.com/repos/spicetify/cli/releases/latest",
+        2 * 1024 * 1024,
+        true,
+    )
+    .await?;
+    let release: GhRelease =
+        serde_json::from_slice(&rel_bytes).context("invalid Spicetify release JSON")?;
     let asset = release
         .assets
         .iter()
@@ -83,15 +88,17 @@ async fn install_spicetify_zip(ctx: &PatchContext) -> Result<String> {
         "[spotify] downloading {} ({})",
         asset.name, release.tag_name
     ));
-    let bytes = ctx
-        .client
-        .get(&asset.browser_download_url)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
-    super::extract_zip_safe(&bytes, install_dir)?;
+    let bytes = crate::infra::http::fetch_bytes_limited(
+        &ctx.client,
+        &asset.browser_download_url,
+        MAX_SPICETIFY_ZIP_BYTES,
+        true,
+    )
+    .await?;
+    let install_dir = install_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || super::extract_zip_safe(&bytes, &install_dir))
+        .await
+        .context("spicetify extract panicked")??;
     Ok(release.tag_name)
 }
 
@@ -101,6 +108,7 @@ fn spicetify_custom_apps_dir() -> Option<PathBuf> {
 
 /// Safely extracts a ZIP into `dest`, stripping a single top-level wrapper dir if present
 /// (handles `marketplace-dist/` vs `marketplace/` release packaging changes).
+/// Extracts to a sibling staging directory first so a failed archive never wipes an existing install.
 fn extract_zip_strip_root(zip_bytes: &[u8], dest: &Path) -> Result<usize> {
     let mut archive =
         zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).context("invalid ZIP archive")?;
@@ -129,36 +137,37 @@ fn extract_zip_strip_root(zip_bytes: &[u8], dest: &Path) -> Result<usize> {
             }
         }
     }
-    let strip = uniform_root.then_some(root_prefix).flatten();
-    if dest.is_dir() {
-        let _ = std::fs::remove_dir_all(dest);
+    let strip_root = uniform_root && root_prefix.is_some();
+    let parent = dest.parent().context("invalid destination dir")?;
+    std::fs::create_dir_all(parent)?;
+    let staging = tempfile::tempdir_in(parent)?;
+    let staged_dir = staging.path().join("pkg");
+    let count = super::extract_zip_archive_with_options(
+        &mut archive,
+        &staged_dir,
+        strip_root,
+        MAX_EXTRACTED_BYTES,
+    )?;
+
+    let backup = parent.join(format!(
+        ".{}.bak",
+        dest.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    let had_existing = dest.is_dir();
+    if backup.is_dir() {
+        let _ = std::fs::remove_dir_all(&backup);
     }
-    std::fs::create_dir_all(dest)?;
-    let mut count = 0usize;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        let Some(enc) = entry.enclosed_name() else {
-            bail!("unsafe ZIP entry path rejected: {}", entry.name());
-        };
-        let rel = if let Some(ref p) = strip {
-            enc.strip_prefix(p).unwrap_or(&enc).to_path_buf()
-        } else {
-            enc.clone()
-        };
-        if rel.as_os_str().is_empty() {
-            continue;
+    if had_existing {
+        std::fs::rename(dest, &backup)?;
+    }
+    if let Err(err) = std::fs::rename(&staged_dir, dest) {
+        if had_existing {
+            let _ = std::fs::rename(&backup, dest);
         }
-        let out_path = dest.join(rel);
-        if entry.is_dir() {
-            std::fs::create_dir_all(&out_path)?;
-        } else {
-            if let Some(parent) = out_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mut out = std::fs::File::create(&out_path)?;
-            std::io::copy(&mut entry, &mut out)?;
-            count += 1;
-        }
+        return Err(err.into());
+    }
+    if backup.is_dir() {
+        let _ = std::fs::remove_dir_all(&backup);
     }
     Ok(count)
 }
@@ -167,14 +176,15 @@ async fn install_spicetify_marketplace(ctx: &PatchContext) -> Result<String> {
     let Some(apps_dir) = spicetify_custom_apps_dir() else {
         bail!("APPDATA is not set");
     };
-    let release: GhRelease = ctx
-        .client
-        .get("https://api.github.com/repos/spicetify/marketplace/releases/latest")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let rel_bytes = crate::infra::http::fetch_bytes_limited(
+        &ctx.client,
+        "https://api.github.com/repos/spicetify/marketplace/releases/latest",
+        2 * 1024 * 1024,
+        true,
+    )
+    .await?;
+    let release: GhRelease =
+        serde_json::from_slice(&rel_bytes).context("invalid Marketplace release JSON")?;
     let asset = release
         .assets
         .iter()
@@ -184,15 +194,17 @@ async fn install_spicetify_marketplace(ctx: &PatchContext) -> Result<String> {
         "[spotify] downloading Marketplace {} ({})",
         asset.name, release.tag_name
     ));
-    let bytes = ctx
-        .client
-        .get(&asset.browser_download_url)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
-    extract_zip_strip_root(&bytes, &apps_dir.join("marketplace"))?;
+    let bytes = crate::infra::http::fetch_bytes_limited(
+        &ctx.client,
+        &asset.browser_download_url,
+        MAX_MARKETPLACE_ZIP_BYTES,
+        true,
+    )
+    .await?;
+    let dest = apps_dir.join("marketplace");
+    tokio::task::spawn_blocking(move || extract_zip_strip_root(&bytes, &dest))
+        .await
+        .context("marketplace extract panicked")??;
     Ok(release.tag_name)
 }
 
@@ -251,24 +263,26 @@ impl Patcher for SpotifyPatcher {
 
             // 1. Live-fetch SpotX run.ps1 (never touch Defender exclusions).
             ctx.log("[spotify] fetching SpotX run.ps1...");
-            let script = ctx
-                .client
-                .get(SPOTX_RAW_URL)
-                .send()
-                .await?
-                .error_for_status()?
-                .text()
-                .await?;
-            if script.len() < MIN_SPOTX_BYTES {
+            let script_bytes = crate::infra::http::fetch_bytes_limited(
+                &ctx.client,
+                SPOTX_RAW_URL,
+                MAX_SPOTX_BYTES,
+                true,
+            )
+            .await?;
+            if script_bytes.len() < MIN_SPOTX_BYTES {
                 bail!(
                     "SpotX response unexpectedly short ({} B); refusing stub",
-                    script.len()
+                    script_bytes.len()
                 );
             }
-            let tmp_dir = ctx.data_dir.join("tools").join("spotx");
-            std::fs::create_dir_all(&tmp_dir)?;
-            let script_path = tmp_dir.join("run.ps1");
-            std::fs::write(&script_path, &script)?;
+            let script_path = ctx.data_dir.join("tools").join("spotx").join("run.ps1");
+            let write_path = script_path.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::state::atomic_write_bytes(&write_path, &script_bytes)
+            })
+            .await
+            .context("spotx write panicked")??;
 
             #[cfg(windows)]
             let was_running = super::is_process_running("Spotify.exe").await;
@@ -313,13 +327,26 @@ impl Patcher for SpotifyPatcher {
             if let Some(bin) = spicetify_bin() {
                 let mut cfg_cmd = tokio::process::Command::new(&bin);
                 cfg_cmd.args(["-q", "config", "custom_apps", "marketplace"]);
-                let _ = super::run_child_with_timeout(
+                match super::run_child_with_timeout(
                     &mut cfg_cmd,
                     std::time::Duration::from_secs(30),
                     "Spicetify config marketplace",
                     Some(&ctx.log_tx),
                 )
-                .await;
+                .await
+                {
+                    Ok(st) if st.success() => {}
+                    Ok(st) => {
+                        ctx.log(format!(
+                            "[spotify] WARN: spicetify config custom_apps marketplace exited with {st}"
+                        ));
+                    }
+                    Err(e) => {
+                        ctx.log(format!(
+                            "[spotify] WARN: spicetify config custom_apps marketplace failed: {e}"
+                        ));
+                    }
+                }
 
                 let mut sp_cmd = tokio::process::Command::new(bin);
                 sp_cmd.args(["-q", "backup", "apply"]);
@@ -364,18 +391,32 @@ impl Patcher for SpotifyPatcher {
             {
                 let mut sp_cmd = tokio::process::Command::new(bin);
                 sp_cmd.args(["-q", "restore"]);
-                let _ = super::run_child_with_timeout(
+                match super::run_child_with_timeout(
                     &mut sp_cmd,
                     std::time::Duration::from_secs(120),
                     "Spicetify restore",
                     Some(&ctx.log_tx),
                 )
-                .await;
+                .await
+                {
+                    Ok(st) if st.success() => {}
+                    Ok(st) => {
+                        ctx.log(format!(
+                            "[spotify] WARN: spicetify restore exited with {st}"
+                        ));
+                    }
+                    Err(e) => {
+                        ctx.log(format!("[spotify] WARN: spicetify restore failed: {e}"));
+                    }
+                }
             }
             let Some(dir) = spotify_dir() else {
                 bail!("APPDATA is not set");
             };
-            let count = restore_spotx_baks(&dir)?;
+            let restore_dir = dir.clone();
+            let count = tokio::task::spawn_blocking(move || restore_spotx_baks(&restore_dir))
+                .await
+                .context("spotx restore panicked")??;
             ctx.log(format!("[spotify] restored {count} SpotX backup file(s)"));
             #[cfg(windows)]
             if was_running {

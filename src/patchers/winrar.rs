@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
 use super::{BoxFuture, Category, PatchContext, PatchReport, PatchStatus, Patcher, PatcherMeta};
-use crate::state::{backup_file, restore_latest};
+use crate::state::{atomic_write_bytes, backup_file, try_restore_latest};
 
 const KEY_1: &[u8] = include_bytes!("../../assets/winrar/rarreg_1.key");
 const KEY_2: &[u8] = include_bytes!("../../assets/winrar/rarreg_2.key");
@@ -35,13 +35,15 @@ fn detect_install_dir() -> Option<PathBuf> {
             }
         }
     }
-    for cand in [r"C:\Program Files\WinRAR", r"C:\Program Files (x86)\WinRAR"] {
-        let p = PathBuf::from(cand);
-        if p.join("WinRAR.exe").is_file() {
-            return Some(p);
+    let mut cands = Vec::new();
+    for env in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(base) = std::env::var_os(env) {
+            cands.push(PathBuf::from(base).join("WinRAR"));
         }
     }
-    None
+    cands.push(PathBuf::from(r"C:\Program Files\WinRAR"));
+    cands.push(PathBuf::from(r"C:\Program Files (x86)\WinRAR"));
+    cands.into_iter().find(|p| p.join("WinRAR.exe").is_file())
 }
 
 fn appdata_key_dir() -> Option<PathBuf> {
@@ -84,12 +86,34 @@ pub fn apply_to_dir(data_dir: &Path, key_dir: &Path, dry_run: bool) -> Result<Pa
         backup_file(data_dir, META.id, &target)?;
         warnings.push("Backed up existing rarreg.key before replacing.".into());
     }
-    std::fs::write(&target, KEY_1)
+    atomic_write_bytes(&target, KEY_1)
         .with_context(|| format!("failed writing {}", target.display()))?;
     Ok(PatchReport {
         summary: format!("Installed WinRAR key to {}", target.display()),
         warnings,
     })
+}
+
+pub fn restore_from_dir(data_dir: &Path, key_dir: Option<&Path>) -> Result<PatchReport> {
+    match try_restore_latest(data_dir, META.id)? {
+        Some(path) => Ok(PatchReport {
+            summary: format!("Restored backup to {}", path.display()),
+            warnings: vec![],
+        }),
+        None => {
+            if let Some(dir) = key_dir {
+                let target = dir.join("rarreg.key");
+                if target.is_file() {
+                    std::fs::remove_file(&target)?;
+                    return Ok(PatchReport {
+                        summary: format!("Removed {}", target.display()),
+                        warnings: vec![],
+                    });
+                }
+            }
+            bail!("nothing to restore for winrar")
+        }
+    }
 }
 
 impl Patcher for WinRarPatcher {
@@ -138,29 +162,20 @@ impl Patcher for WinRarPatcher {
                 bail!("APPDATA is not set");
             };
             ctx.log(format!("[winrar] target: {}", key_dir.display()));
-            apply_to_dir(&ctx.data_dir, &key_dir, dry_run)
+            let data_dir = ctx.data_dir.clone();
+            tokio::task::spawn_blocking(move || apply_to_dir(&data_dir, &key_dir, dry_run))
+                .await
+                .context("winrar apply panicked")?
         })
     }
 
     fn restore<'a>(&'a self, ctx: &'a PatchContext) -> BoxFuture<'a, Result<PatchReport>> {
         Box::pin(async move {
-            if let Ok(path) = restore_latest(&ctx.data_dir, META.id) {
-                return Ok(PatchReport {
-                    summary: format!("Restored backup to {}", path.display()),
-                    warnings: vec![],
-                });
-            }
-            if let Some(key_dir) = appdata_key_dir() {
-                let target = key_dir.join("rarreg.key");
-                if target.is_file() {
-                    std::fs::remove_file(&target)?;
-                    return Ok(PatchReport {
-                        summary: format!("Removed {}", target.display()),
-                        warnings: vec![],
-                    });
-                }
-            }
-            bail!("nothing to restore for winrar")
+            let data_dir = ctx.data_dir.clone();
+            let key_dir = appdata_key_dir();
+            tokio::task::spawn_blocking(move || restore_from_dir(&data_dir, key_dir.as_deref()))
+                .await
+                .context("winrar restore panicked")?
         })
     }
 }
@@ -185,7 +200,29 @@ mod tests {
         assert!(r2.summary.contains("Already patched"));
 
         // Restore brings back original paid key.
-        restore_latest(data.path(), META.id).unwrap();
+        restore_from_dir(data.path(), Some(target_dir.path())).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"PAID-USER-KEY");
+    }
+
+    #[test]
+    fn corrupt_backup_refuses_to_delete_existing_key() {
+        let data = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let target = target_dir.path().join("rarreg.key");
+        std::fs::write(&target, b"USER-KEY").unwrap();
+        apply_to_dir(data.path(), target_dir.path(), false).unwrap();
+
+        // Corrupt the latest backed-up file.
+        let bdir = data.path().join("backups").join(META.id);
+        let run_dir = std::fs::read_dir(&bdir)
+            .unwrap()
+            .flatten()
+            .find(|e| e.path().is_dir())
+            .unwrap()
+            .path();
+        std::fs::write(run_dir.join("rarreg.key"), b"CORRUPTED").unwrap();
+
+        assert!(restore_from_dir(data.path(), Some(target_dir.path())).is_err());
+        assert!(target.is_file());
     }
 }

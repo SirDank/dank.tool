@@ -6,6 +6,9 @@ use super::{BoxFuture, Category, PatchContext, PatchReport, PatchStatus, Patcher
 use crate::infra::updater::verify_sha256;
 use crate::state::backup_file;
 
+const MAX_MILLENNIUM_ZIP_BYTES: usize = 80 * 1024 * 1024;
+const MAX_SHA256_BYTES: usize = 16 * 1024;
+
 pub static META: PatcherMeta = PatcherMeta {
     id: "millennium",
     name: "Steam Millennium",
@@ -58,6 +61,18 @@ pub fn has_non_ascii_profile() -> bool {
     std::env::var("USERPROFILE").is_ok_and(|p| !p.is_ascii())
 }
 
+/// Parses a strict 64-char hex SHA-256 digest from an upstream `.sha256` sidecar file.
+pub fn parse_sha256_sidecar(bytes: &[u8]) -> Result<String> {
+    let sha_text =
+        std::str::from_utf8(bytes).context("Millennium .sha256 asset is not valid UTF-8")?;
+    sha_text
+        .split_whitespace()
+        .next()
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|h| h.to_ascii_lowercase())
+        .context("Millennium .sha256 asset missing valid 64-char hex digest")
+}
+
 /// Removes Millennium's installed files plus runtime CEF `version.dll` hardlinks.
 pub fn cleanup_millennium(steam_dir: &Path) -> Result<()> {
     let wsock = steam_dir.join("wsock32.dll");
@@ -69,8 +84,8 @@ pub fn cleanup_millennium(steam_dir: &Path) -> Result<()> {
         std::fs::remove_dir_all(&dir)?;
     }
     for rel in [
-        r"bin\cef\cef.win7x64\version.dll",
-        r"bin\cef\cef.win64\version.dll",
+        "bin/cef/cef.win7x64/version.dll",
+        "bin/cef/cef.win64/version.dll",
     ] {
         let hook = steam_dir.join(rel);
         if hook.is_file() {
@@ -139,14 +154,15 @@ impl Patcher for MillenniumPatcher {
                 );
             }
 
-            let release: GhRelease = ctx
-                .client
-                .get("https://api.github.com/repos/SteamClientHomebrew/Millennium/releases/latest")
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
+            let rel_bytes = crate::infra::http::fetch_bytes_limited(
+                &ctx.client,
+                "https://api.github.com/repos/SteamClientHomebrew/Millennium/releases/latest",
+                2 * 1024 * 1024,
+                true,
+            )
+            .await?;
+            let release: GhRelease =
+                serde_json::from_slice(&rel_bytes).context("invalid Millennium release JSON")?;
             let zip_asset = release
                 .assets
                 .iter()
@@ -156,56 +172,59 @@ impl Patcher for MillenniumPatcher {
                 "[millennium] downloading {} ({})",
                 zip_asset.name, release.tag_name
             ));
-            let zip_bytes = ctx
-                .client
-                .get(&zip_asset.browser_download_url)
-                .send()
-                .await?
-                .error_for_status()?
-                .bytes()
-                .await?;
+            let zip_bytes = crate::infra::http::fetch_bytes_limited(
+                &ctx.client,
+                &zip_asset.browser_download_url,
+                MAX_MILLENNIUM_ZIP_BYTES,
+                true,
+            )
+            .await?;
 
             if let Some(sha_asset) = release
                 .assets
                 .iter()
                 .find(|a| a.name == format!("{}.sha256", zip_asset.name))
             {
-                let sha_text = ctx
-                    .client
-                    .get(&sha_asset.browser_download_url)
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .text()
-                    .await?;
-                if let Some(expected) = sha_text.split_whitespace().next() {
-                    verify_sha256(&zip_bytes, expected)?;
-                }
+                let sha_bytes = crate::infra::http::fetch_bytes_limited(
+                    &ctx.client,
+                    &sha_asset.browser_download_url,
+                    MAX_SHA256_BYTES,
+                    true,
+                )
+                .await?;
+                let expected = parse_sha256_sidecar(&sha_bytes)?;
+                verify_sha256(&zip_bytes, &expected)?;
             }
 
             #[cfg(windows)]
             let was_running = super::is_process_running("steam.exe").await;
-            let mut stop_cmd = tokio::process::Command::new(steam.join("steam.exe"));
-            stop_cmd.arg("-shutdown");
-            let _ = super::run_child_with_timeout(
-                &mut stop_cmd,
-                std::time::Duration::from_secs(15),
-                "steam -shutdown",
-                Some(&ctx.log_tx),
-            )
-            .await;
             #[cfg(windows)]
-            {
+            if was_running {
+                let mut stop_cmd = tokio::process::Command::new(steam.join("steam.exe"));
+                stop_cmd.arg("-shutdown");
+                let _ = super::run_child_with_timeout(
+                    &mut stop_cmd,
+                    std::time::Duration::from_secs(15),
+                    "steam -shutdown",
+                    Some(&ctx.log_tx),
+                )
+                .await;
                 tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
                 super::kill_process("steam.exe").await;
                 super::kill_process("steamwebhelper.exe").await;
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
-            let wsock = steam.join("wsock32.dll");
-            if wsock.is_file() {
-                backup_file(&ctx.data_dir, META.id, &wsock)?;
-            }
-            let count = super::extract_zip_safe(&zip_bytes, &steam)?;
+            let data_dir = ctx.data_dir.clone();
+            let steam_c = steam.clone();
+            let count = tokio::task::spawn_blocking(move || -> Result<usize> {
+                let wsock = steam_c.join("wsock32.dll");
+                if wsock.is_file() {
+                    backup_file(&data_dir, META.id, &wsock)?;
+                }
+                super::extract_zip_safe(&zip_bytes, &steam_c)
+            })
+            .await
+            .context("millennium extract panicked")??;
             #[cfg(windows)]
             if was_running {
                 ctx.log("[millennium] restarting steam.exe...");
@@ -233,30 +252,41 @@ impl Patcher for MillenniumPatcher {
                     steam.display()
                 );
             }
-            let mut stop_cmd = tokio::process::Command::new(steam.join("steam.exe"));
-            stop_cmd.arg("-shutdown");
-            let _ = super::run_child_with_timeout(
-                &mut stop_cmd,
-                std::time::Duration::from_secs(15),
-                "steam -shutdown",
-                Some(&ctx.log_tx),
-            )
-            .await;
             #[cfg(windows)]
-            {
+            if super::is_process_running("steam.exe").await {
+                let mut stop_cmd = tokio::process::Command::new(steam.join("steam.exe"));
+                stop_cmd.arg("-shutdown");
+                let _ = super::run_child_with_timeout(
+                    &mut stop_cmd,
+                    std::time::Duration::from_secs(15),
+                    "steam -shutdown",
+                    Some(&ctx.log_tx),
+                )
+                .await;
                 tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
                 super::kill_process("steam.exe").await;
                 super::kill_process("steamwebhelper.exe").await;
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
-            cleanup_millennium(&steam)?;
-            let _ = crate::state::restore_latest(&ctx.data_dir, META.id);
+            let steam_c = steam.clone();
+            let data_dir = ctx.data_dir.clone();
+            let restore_warn = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+                cleanup_millennium(&steam_c)?;
+                let mut warnings = Vec::new();
+                match crate::state::try_restore_latest(&data_dir, META.id) {
+                    Ok(Some(_)) | Ok(None) => {}
+                    Err(e) => warnings.push(format!("Could not restore wsock32.dll backup: {e}")),
+                }
+                Ok(warnings)
+            })
+            .await
+            .context("millennium restore panicked")??;
             Ok(PatchReport {
                 summary: format!(
                     "Removed Millennium and CEF version.dll hooks from {}",
                     steam.display()
                 ),
-                warnings: vec![],
+                warnings: restore_warn,
             })
         })
     }
@@ -271,8 +301,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let wsock = dir.path().join("wsock32.dll");
         let mill = dir.path().join("millennium").join("lib");
-        let hook1 = dir.path().join(r"bin\cef\cef.win64\version.dll");
-        let hook2 = dir.path().join(r"bin\cef\cef.win7x64\version.dll");
+        let hook1 = dir.path().join("bin/cef/cef.win64/version.dll");
+        let hook2 = dir.path().join("bin/cef/cef.win7x64/version.dll");
         std::fs::create_dir_all(&mill).unwrap();
         std::fs::create_dir_all(hook1.parent().unwrap()).unwrap();
         std::fs::create_dir_all(hook2.parent().unwrap()).unwrap();
@@ -285,5 +315,18 @@ mod tests {
         assert!(!dir.path().join("millennium").exists());
         assert!(!hook1.exists());
         assert!(!hook2.exists());
+    }
+
+    #[test]
+    fn parse_sha256_sidecar_validates_strictly() {
+        let valid =
+            "AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899  millennium.zip\n";
+        assert_eq!(
+            parse_sha256_sidecar(valid.as_bytes()).unwrap(),
+            "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+        );
+        assert!(parse_sha256_sidecar(b"").is_err());
+        assert!(parse_sha256_sidecar(b"not-a-hash  file.zip").is_err());
+        assert!(parse_sha256_sidecar(&[0xff, 0xfe]).is_err());
     }
 }

@@ -61,16 +61,20 @@ impl GeoIp {
 
 /// Optional HTTP enrichment for `dankware.alwaysdata.net` sync when enabled in Settings.
 pub async fn enrich_ipwhois(client: &reqwest::Client, ip: &str) -> GeoInfo {
-    let url = format!("https://ipwho.is/{ip}");
-    let Ok(Ok(resp)) = tokio::time::timeout(
+    let Ok(parsed_ip) = ip.parse::<IpAddr>() else {
+        return GeoInfo::default();
+    };
+    let url = format!("https://ipwho.is/{parsed_ip}");
+    const MAX_GEO_BYTES: usize = 64 * 1024;
+    let Ok(Ok(bytes)) = tokio::time::timeout(
         std::time::Duration::from_millis(2500),
-        client.get(&url).send(),
+        crate::infra::http::fetch_bytes_limited(client, &url, MAX_GEO_BYTES, true),
     )
     .await
     else {
         return GeoInfo::default();
     };
-    let Ok(val) = resp.json::<serde_json::Value>().await else {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return GeoInfo::default();
     };
     if val.get("success").and_then(serde_json::Value::as_bool) != Some(true) {

@@ -61,7 +61,13 @@ pub async fn run_scan(
     let scanned = Arc::new(AtomicU64::new(0));
     let found = Arc::new(AtomicU64::new(0));
     let started = Instant::now();
-    let geo = Arc::new(GeoIp::open_dir(&cfg.data_dir));
+    let geo_data_dir = cfg.data_dir.clone();
+    let geo = Arc::new(
+        tokio::task::spawn_blocking(move || GeoIp::open_dir(&geo_data_dir))
+            .await
+            .unwrap_or_else(|_| GeoIp::open_dir(&PathBuf::new())),
+    );
+    let sync_sem = Arc::new(Semaphore::new(16));
     let db_path = cfg.data_dir.join("minecraft_servers.db");
 
     let (db_tx, mut db_rx) = mpsc::channel::<McServer>(512);
@@ -78,22 +84,22 @@ pub async fn run_scan(
         if !batch.is_empty() {
             db.batch_upsert(&batch)?;
         }
-        db.checkpoint();
+        let _ = db.checkpoint();
         Ok(())
     });
 
     match cfg.edition {
         Edition::Java => {
-            let sem = Arc::new(Semaphore::new(cfg.concurrency.clamp(1, 2000)));
-            let mut handles = Vec::with_capacity(total.min(4096));
+            let max_conc = cfg.concurrency.clamp(1, 2000);
+            let mut set = tokio::task::JoinSet::new();
             for ip in ips {
                 if cancel.is_cancelled() {
                     break;
                 }
-                let Ok(permit) = sem.clone().acquire_owned().await else {
-                    break;
-                };
-                let (client_c, geo_c, scanned_c, found_c, tx_c, db_tx_c, cancel_c) = (
+                while set.len() >= max_conc {
+                    let _ = set.join_next().await;
+                }
+                let (client_c, geo_c, scanned_c, found_c, tx_c, db_tx_c, cancel_c, sync_sem_c) = (
                     client.clone(),
                     geo.clone(),
                     scanned.clone(),
@@ -101,10 +107,10 @@ pub async fn run_scan(
                     tx.clone(),
                     db_tx.clone(),
                     cancel.clone(),
+                    sync_sem.clone(),
                 );
                 let use_geoip = cfg.use_geoip;
-                handles.push(tokio::spawn(async move {
-                    let _permit = permit;
+                set.spawn(async move {
                     if cancel_c.is_cancelled() {
                         return;
                     }
@@ -117,10 +123,10 @@ pub async fn run_scan(
                     .await
                     {
                         enrich_server(&client_c, &geo_c, &mut srv, use_geoip).await;
-                        sync_to_community(&client_c, &srv);
+                        sync_to_community(&client_c, &srv, &sync_sem_c, &cancel_c);
                         found_c.fetch_add(1, Ordering::Relaxed);
-                        let _ = db_tx_c.try_send(srv.clone());
-                        let _ = tx_c.try_send(ScanEvent::Found(Box::new(srv)));
+                        let _ = db_tx_c.send(srv.clone()).await;
+                        let _ = tx_c.send(ScanEvent::Found(Box::new(srv))).await;
                     }
                     let sc = scanned_c.fetch_add(1, Ordering::Relaxed) + 1;
                     if sc.is_multiple_of(25) || sc as usize == total {
@@ -132,15 +138,20 @@ pub async fn run_scan(
                             pps: sc as f64 / elapsed,
                         }));
                     }
-                }));
-                if handles.len() >= 4096 {
-                    for h in handles.drain(..) {
-                        let _ = h.await;
+                });
+            }
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        set.abort_all();
+                        break;
+                    }
+                    res = set.join_next() => {
+                        if res.is_none() {
+                            break;
+                        }
                     }
                 }
-            }
-            for h in handles {
-                let _ = h.await;
             }
         }
         Edition::Bedrock => {
@@ -155,18 +166,21 @@ pub async fn run_scan(
 
             let sock_rx = sock.clone();
             let cancel_rx = cancel.clone();
-            let (found_rx, geo_rx, tx_rx, db_rx_tx, client_rx) = (
+            let (found_rx, geo_rx, tx_rx, db_rx_tx, client_rx, sync_sem_rx) = (
                 found.clone(),
                 geo.clone(),
                 tx.clone(),
                 db_tx.clone(),
                 client.clone(),
+                sync_sem.clone(),
             );
             let use_geoip = cfg.use_geoip;
             let epoch = started;
 
             let recv_task = tokio::spawn(async move {
                 let mut buf = [0u8; 2048];
+                let enrich_sem = Arc::new(Semaphore::new(64));
+                let mut enrich_set = tokio::task::JoinSet::new();
                 loop {
                     tokio::select! {
                         _ = cancel_rx.cancelled() => break,
@@ -175,12 +189,40 @@ pub async fn run_scan(
                                 Ok((n, SocketAddr::V4(src))) => {
                                     let now_ms = epoch.elapsed().as_millis() as u64;
                                     if let Some(mut srv) = parse_raknet_pong(&src.ip().to_string(), src.port(), &buf[..n], now_ms) {
-                                        enrich_server(&client_rx, &geo_rx, &mut srv, use_geoip).await;
-                                        sync_to_community(&client_rx, &srv);
-                                        found_rx.fetch_add(1, Ordering::Relaxed);
-                                        let _ = db_rx_tx.try_send(srv.clone());
-                                        let _ = tx_rx.try_send(ScanEvent::Found(Box::new(srv)));
+                                        if let Ok(permit) = enrich_sem.clone().try_acquire_owned() {
+                                            let (client_c, geo_c, found_c, tx_c, db_tx_c, cancel_c, sync_sem_c) = (
+                                                client_rx.clone(),
+                                                geo_rx.clone(),
+                                                found_rx.clone(),
+                                                tx_rx.clone(),
+                                                db_rx_tx.clone(),
+                                                cancel_rx.clone(),
+                                                sync_sem_rx.clone(),
+                                            );
+                                            enrich_set.spawn(async move {
+                                                let _permit = permit;
+                                                enrich_server(&client_c, &geo_c, &mut srv, use_geoip).await;
+                                                sync_to_community(&client_c, &srv, &sync_sem_c, &cancel_c);
+                                                found_c.fetch_add(1, Ordering::Relaxed);
+                                                let _ = db_tx_c.send(srv.clone()).await;
+                                                let _ = tx_c.send(ScanEvent::Found(Box::new(srv))).await;
+                                            });
+                                        } else {
+                                            // Burst saturation: skip HTTP GeoIP so valid RakNet hits are never dropped.
+                                            if use_geoip
+                                                && let Ok(ip_addr) = srv.ip.parse::<std::net::IpAddr>()
+                                            {
+                                                let g = geo_rx.lookup(ip_addr);
+                                                srv.country = g.country.or(srv.country.take());
+                                                srv.org = g.org.or(srv.org.take());
+                                            }
+                                            sync_to_community(&client_rx, &srv, &sync_sem_rx, &cancel_rx);
+                                            found_rx.fetch_add(1, Ordering::Relaxed);
+                                            let _ = db_rx_tx.try_send(srv.clone());
+                                            let _ = tx_rx.try_send(ScanEvent::Found(Box::new(srv)));
+                                        }
                                     }
+                                    while enrich_set.try_join_next().is_some() {}
                                 }
                                 Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
                                 Ok((_, SocketAddr::V6(_))) | Err(_) => continue,
@@ -188,12 +230,13 @@ pub async fn run_scan(
                         }
                     }
                 }
+                while enrich_set.join_next().await.is_some() {}
             });
 
             // Enforce >= 1s per-IP RakNet interval (RakLib bans >200 pkt/tick).
             let mut last_ping: HashMap<Ipv4Addr, Instant> = HashMap::new();
-            let sem = Arc::new(Semaphore::new(cfg.concurrency.clamp(1, 512)));
-            let mut nn_handles = Vec::new();
+            let max_nn_conc = cfg.concurrency.clamp(1, 512);
+            let mut nn_set = tokio::task::JoinSet::new();
             let guid = rand::random::<u64>();
 
             for (i, ip) in ips.into_iter().enumerate() {
@@ -205,40 +248,39 @@ pub async fn run_scan(
                 {
                     tokio::time::sleep(Duration::from_secs(1) - prev.elapsed()).await;
                 }
+                if last_ping.len() > 4096 {
+                    last_ping.retain(|_, t| t.elapsed() < Duration::from_secs(1));
+                }
                 last_ping.insert(ip, Instant::now());
                 let pkt = build_raknet_ping(epoch.elapsed().as_millis() as u64, guid);
                 let _ = sock.send_to(&pkt, SocketAddrV4::new(ip, port)).await;
 
                 // Always probe NetherNet plaintext HTTP /v1/join in parallel.
-                if let Ok(permit) = sem.clone().acquire_owned().await {
-                    let (client_c, geo_c, found_c, tx_c, db_tx_c, cancel_c) = (
-                        client.clone(),
-                        geo.clone(),
-                        found.clone(),
-                        tx.clone(),
-                        db_tx.clone(),
-                        cancel.clone(),
-                    );
-                    let use_geoip = cfg.use_geoip;
-                    nn_handles.push(tokio::spawn(async move {
-                        let _permit = permit;
-                        if cancel_c.is_cancelled() {
-                            return;
-                        }
-                        if let Some(mut srv) = probe_nethernet(&client_c, ip, port).await {
-                            enrich_server(&client_c, &geo_c, &mut srv, use_geoip).await;
-                            sync_to_community(&client_c, &srv);
-                            found_c.fetch_add(1, Ordering::Relaxed);
-                            let _ = db_tx_c.try_send(srv.clone());
-                            let _ = tx_c.try_send(ScanEvent::Found(Box::new(srv)));
-                        }
-                    }));
-                    if nn_handles.len() >= 1024 {
-                        for h in nn_handles.drain(..) {
-                            let _ = h.await;
-                        }
-                    }
+                while nn_set.len() >= max_nn_conc {
+                    let _ = nn_set.join_next().await;
                 }
+                let (client_c, geo_c, found_c, tx_c, db_tx_c, cancel_c, sync_sem_c) = (
+                    client.clone(),
+                    geo.clone(),
+                    found.clone(),
+                    tx.clone(),
+                    db_tx.clone(),
+                    cancel.clone(),
+                    sync_sem.clone(),
+                );
+                let use_geoip = cfg.use_geoip;
+                nn_set.spawn(async move {
+                    if cancel_c.is_cancelled() {
+                        return;
+                    }
+                    if let Some(mut srv) = probe_nethernet(&client_c, ip, port).await {
+                        enrich_server(&client_c, &geo_c, &mut srv, use_geoip).await;
+                        sync_to_community(&client_c, &srv, &sync_sem_c, &cancel_c);
+                        found_c.fetch_add(1, Ordering::Relaxed);
+                        let _ = db_tx_c.send(srv.clone()).await;
+                        let _ = tx_c.send(ScanEvent::Found(Box::new(srv))).await;
+                    }
+                });
 
                 let sc = scanned.fetch_add(1, Ordering::Relaxed) + 1;
                 if sc.is_multiple_of(25) || i + 1 == total {
@@ -252,17 +294,17 @@ pub async fn run_scan(
                 }
                 tokio::time::sleep(Duration::from_micros(500)).await; // ~2,000 PPS cap
             }
-            for h in nn_handles {
-                let _ = h.await;
+            while nn_set.join_next().await.is_some() {}
+            if !cancel.is_cancelled() {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                cancel.cancel();
             }
-            tokio::time::sleep(Duration::from_millis(1200)).await;
-            cancel.cancel();
             let _ = recv_task.await;
         }
     }
 
     drop(db_tx);
-    let _ = db_task.await;
+    let db_res = db_task.await;
 
     let elapsed = started.elapsed().as_secs_f64().max(0.001);
     let sc = scanned.load(Ordering::Relaxed) as usize;
@@ -274,6 +316,7 @@ pub async fn run_scan(
             pps: sc as f64 / elapsed,
         }))
         .await;
+    db_res.map_err(|e| anyhow::anyhow!("scanner DB task panicked: {e}"))??;
     Ok(())
 }
 
@@ -293,7 +336,18 @@ async fn enrich_server(client: &reqwest::Client, geo: &GeoIp, srv: &mut McServer
     srv.domain = full.domain.or(srv.domain.take());
 }
 
-fn sync_to_community(client: &reqwest::Client, srv: &McServer) {
+fn sync_to_community(
+    client: &reqwest::Client,
+    srv: &McServer,
+    sem: &Arc<Semaphore>,
+    cancel: &CancellationToken,
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
+    let Ok(permit) = sem.clone().try_acquire_owned() else {
+        return;
+    };
     let client = client.clone();
     let url = format!(
         "https://dankware.alwaysdata.net/minecraft/{}-server-list",
@@ -306,6 +360,7 @@ fn sync_to_community(client: &reqwest::Client, srv: &McServer) {
         "domain": srv.domain.as_deref().unwrap_or(""),
     });
     tokio::spawn(async move {
+        let _permit = permit;
         let _ = tokio::time::timeout(
             Duration::from_secs(4),
             client.post(&url).json(&payload).send(),

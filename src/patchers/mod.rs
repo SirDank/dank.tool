@@ -125,31 +125,119 @@ pub fn find_patcher(id: &str) -> Option<Box<dyn Patcher>> {
         .find(|p| p.meta().id.eq_ignore_ascii_case(id))
 }
 
-/// Safely extracts a ZIP archive into `dest`, rejecting path traversal entries (Zip Slip).
-pub fn extract_zip_safe(zip_bytes: &[u8], dest: &Path) -> Result<usize> {
-    let cursor = io::Cursor::new(zip_bytes);
-    let mut archive = zip::ZipArchive::new(cursor).context("invalid ZIP archive")?;
+/// Safely extracts an opened `ZipArchive` into `dest`, rejecting path traversal entries
+/// (Zip Slip), optionally stripping a single common root folder, and enforcing a byte cap.
+pub fn extract_zip_archive_with_options<R: io::Read + io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    dest: &Path,
+    strip_root: bool,
+    max_total_bytes: u64,
+) -> Result<usize> {
+    use std::io::Read;
     std::fs::create_dir_all(dest)?;
 
+    let mut total_written = 0u64;
     let mut count = 0usize;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
         let Some(rel_path) = entry.enclosed_name() else {
             bail!("unsafe ZIP entry path rejected: {}", entry.name());
         };
-        let out_path = dest.join(rel_path);
+        let target_rel: PathBuf = if strip_root {
+            let mut comps = rel_path.components();
+            if comps.next().is_none() {
+                continue;
+            }
+            let stripped: PathBuf = comps.collect();
+            if stripped.as_os_str().is_empty() {
+                continue;
+            }
+            stripped
+        } else {
+            rel_path
+        };
+        let out_path = dest.join(target_rel);
         if entry.is_dir() {
             std::fs::create_dir_all(&out_path)?;
         } else {
+            let remaining = max_total_bytes.saturating_sub(total_written);
+            if remaining == 0 {
+                bail!("ZIP archive exceeded {max_total_bytes}-byte extraction limit");
+            }
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
             let mut out_file = std::fs::File::create(&out_path)?;
-            io::copy(&mut entry, &mut out_file)?;
+            let mut limited = (&mut entry).take(remaining.saturating_add(1));
+            let written = io::copy(&mut limited, &mut out_file)?;
+            total_written = total_written.saturating_add(written);
+            if total_written > max_total_bytes {
+                let _ = std::fs::remove_file(&out_path);
+                bail!("ZIP archive exceeded {max_total_bytes}-byte extraction limit");
+            }
             count += 1;
         }
     }
     Ok(count)
+}
+
+/// Safely extracts a ZIP archive into `dest`, rejecting path traversal entries (Zip Slip),
+/// optionally stripping a single common root folder, and enforcing a total extracted byte cap.
+pub fn extract_zip_with_options(
+    zip_bytes: &[u8],
+    dest: &Path,
+    strip_root: bool,
+    max_total_bytes: u64,
+) -> Result<usize> {
+    let mut archive =
+        zip::ZipArchive::new(io::Cursor::new(zip_bytes)).context("invalid ZIP archive")?;
+    extract_zip_archive_with_options(&mut archive, dest, strip_root, max_total_bytes)
+}
+
+/// Safely extracts a ZIP archive into `dest`, rejecting path traversal entries (Zip Slip).
+pub fn extract_zip_safe(zip_bytes: &[u8], dest: &Path) -> Result<usize> {
+    extract_zip_with_options(zip_bytes, dest, false, 512 * 1024 * 1024)
+}
+
+/// Strips ANSI CSI/OSC escape sequences and ASCII control characters without altering `§`
+/// or collapsing intentional indentation.
+pub fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    let mut prev = '\0';
+                    for c in chars.by_ref() {
+                        if c == '\x07' || (prev == '\x1b' && c == '\\') {
+                            break;
+                        }
+                        prev = c;
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch.is_control() && ch != '\t' {
+            continue;
+        }
+        out.push(ch);
+    }
+    out.trim_end().to_string()
 }
 
 #[cfg(windows)]
@@ -303,7 +391,7 @@ pub async fn run_child_with_timeout_captured(
             pipe_tasks.push(tokio::spawn(async move {
                 let mut lines = BufReader::new(out).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    let clean = crate::scanner::protocol::strip_motd(&line);
+                    let clean = strip_ansi(&line);
                     if !clean.is_empty() {
                         push_cap(&cap_c, &clean);
                         let _ = tx_c.try_send(clean);
@@ -317,7 +405,7 @@ pub async fn run_child_with_timeout_captured(
             pipe_tasks.push(tokio::spawn(async move {
                 let mut lines = BufReader::new(err).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    let clean = crate::scanner::protocol::strip_motd(&line);
+                    let clean = strip_ansi(&line);
                     if !clean.is_empty() {
                         push_cap(&cap_c, &clean);
                         let _ = tx_c.try_send(clean);
@@ -376,6 +464,7 @@ pub async fn is_process_running(image_name: &str) -> bool {
 }
 
 /// Relaunches a GUI executable detached without inheriting console stdio.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn relaunch_detached(exe: &Path, args: &[&str]) {
     if !exe.is_file() {
         return;
@@ -403,16 +492,9 @@ pub async fn kill_process(image_name: &str) {
     .await;
 }
 
-/// Checks if a directory is writable by the current user via a tiny probe file.
+/// Checks if a directory is writable by the current user via a collision-safe temp file probe.
 pub fn is_dir_writable(dir: &Path) -> bool {
-    let probe = dir.join(".dank_probe");
-    match std::fs::write(&probe, b"") {
-        Ok(()) => {
-            let _ = std::fs::remove_file(probe);
-            true
-        }
-        Err(_) => false,
-    }
+    tempfile::NamedTempFile::new_in(dir).is_ok()
 }
 
 #[cfg(test)]
@@ -465,5 +547,32 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("timed out"));
+    }
+
+    #[test]
+    fn strip_ansi_preserves_section_sign_and_indentation() {
+        let raw = "\x1b[32m  ok\x1b[0m \u{00a7}ahello\x1b]0;title\x07\r\n";
+        assert_eq!(strip_ansi(raw), "  ok \u{00a7}ahello");
+    }
+
+    #[test]
+    fn extract_zip_enforces_total_byte_limit() {
+        use std::io::Write;
+        let mut buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(io::Cursor::new(&mut buf));
+            zw.start_file("root/a.bin", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(&[1u8; 64]).unwrap();
+            zw.finish().unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert!(extract_zip_with_options(&buf, dir.path(), true, 32).is_err());
+        let ok_dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            extract_zip_with_options(&buf, ok_dir.path(), true, 128).unwrap(),
+            1
+        );
+        assert!(ok_dir.path().join("a.bin").is_file());
     }
 }
