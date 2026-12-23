@@ -5,9 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [4.0.1] - 2026-12-23
+
 ### Changed
 - Legacy v3→v4 updater (`__src__/updater.py`) now auto-launches the verified installer without an `[ENTER]` prompt.
 - Updated `zip` to `9.10.0` (handling `entry.name()` returning `Result`) and `windows-sys` to `0.101.0`; upgraded workflow actions (`actions/checkout@v7`, `actions/attest-build-provenance@v4`, `softprops/action-gh-release@v3`).
+- Release workflow now publishes the standalone portable executable (`dank-tool-*-portable.exe`) alongside the transition `.zip` for `v4.0.0 → v4.0.1` compatibility (drop `.zip` in `v4.0.2+`), setup `.exe`, `SHA256SUMS.txt`, and `SHA256SUMS.txt.sig`.
+- Native self-updater now accepts `*-portable.exe` directly and only requires the asset matching the running mode (portable vs installer).
 - CI workflow now uploads `target/release/dank-tool.exe` as the `dank-tool-windows-x86_64` artifact (7-day retention).
 
 ### Fixed

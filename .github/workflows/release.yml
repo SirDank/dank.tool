@@ -68,7 +68,7 @@ jobs:
           }
           Start-Process -FilePath $out -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/SP-" -Wait
 
-      - name: Package installer & portable zip
+      - name: Package installer & portable binaries
         shell: pwsh
         run: |
           $ver = "${{ github.ref_name }}".TrimStart('v')
@@ -83,6 +83,9 @@ jobs:
           if (-not $iscc) { throw "ISCC.exe not found after installing Inno Setup" }
           & $iscc "/DMyAppVersion=$ver" installer\dank-tool.iss
 
+          Copy-Item target\release\dank-tool.exe "dist\dank-tool-$ver-x86_64-windows-portable.exe" -Force
+
+          # Transition compatibility: keep portable .zip for v4.0.0 -> v4.0.1 clients (drop in v4.0.2+).
           $port = "dist\portable"
           New-Item -ItemType Directory -Force -Path $port | Out-Null
           Copy-Item target\release\dank-tool.exe "$port\dank-tool.exe"
@@ -90,7 +93,7 @@ jobs:
           New-Item -ItemType File -Force -Path "$port\portable.flag" | Out-Null
           Compress-Archive -Path "$port\*" -DestinationPath "dist\dank-tool-$ver-x86_64-windows-portable.zip" -Force
 
-          Get-FileHash "dist\dank-tool-setup-$ver.exe","dist\dank-tool-$ver-x86_64-windows-portable.zip" -Algorithm SHA256 |
+          Get-FileHash "dist\dank-tool-setup-$ver.exe","dist\dank-tool-$ver-x86_64-windows-portable.exe","dist\dank-tool-$ver-x86_64-windows-portable.zip" -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
             Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ascii
 
@@ -109,6 +112,7 @@ jobs:
         with:
           subject-path: |
             dist/dank-tool-setup-*.exe
+            dist/dank-tool-*-portable.exe
             dist/dank-tool-*-portable.zip
 
       - name: Extract release notes from CHANGELOG.md
@@ -131,6 +135,7 @@ jobs:
         with:
           files: |
             dist/dank-tool-setup-*.exe
+            dist/dank-tool-*-portable.exe
             dist/dank-tool-*-portable.zip
             dist/SHA256SUMS.txt
             dist/SHA256SUMS.txt.sig

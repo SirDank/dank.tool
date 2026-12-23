@@ -23,10 +23,10 @@ const UPDATE_PUBKEY_HEX: Option<&str> = match option_env!("UPDATE_PUBKEY_HEX") {
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
     pub version: Version,
-    pub installer_name: String,
-    pub installer_url: String,
-    pub portable_name: String,
-    pub portable_url: String,
+    pub installer_name: Option<String>,
+    pub installer_url: Option<String>,
+    pub portable_name: Option<String>,
+    pub portable_url: Option<String>,
     pub checksums_url: String,
     pub signature_url: Option<String>,
 }
@@ -69,24 +69,37 @@ pub async fn check_for_update(client: &Client) -> Result<Option<UpdateInfo>> {
             .find(|a| pred(&a.name))
             .map(|a| (a.name.clone(), a.browser_download_url.clone()))
     };
-    let (installer_name, installer_url) = find(&|n| n.ends_with(".exe") && n.contains("setup"))
-        .context("release missing setup .exe asset")?;
-    let (portable_name, portable_url) = find(&|n| n.ends_with(".zip") && n.contains("portable"))
-        .context("release missing portable .zip asset")?;
+    let installer = find(&|n| n.ends_with(".exe") && n.contains("setup"));
+    let portable = find(&|n| n.ends_with(".exe") && n.contains("portable"));
     let (_, checksums_url) =
         find(&|n| n == "SHA256SUMS.txt").context("release missing SHA256SUMS.txt")?;
     let signature_url = find(&|n| n == "SHA256SUMS.txt.sig").map(|(_, u)| u);
 
-    if !is_safe_asset_name(&installer_name) || !is_safe_asset_name(&portable_name) {
-        bail!("release contains unsafe asset filename");
+    if installer.is_none() && portable.is_none() {
+        bail!("release missing both setup .exe and portable .exe assets");
     }
-    if !is_https_url(&installer_url)
-        || !is_https_url(&portable_url)
-        || !is_https_url(&checksums_url)
-        || signature_url.as_deref().is_some_and(|u| !is_https_url(u))
+    if let Some((ref name, ref url)) = installer
+        && (!is_safe_asset_name(name) || !is_https_url(url))
     {
-        bail!("release contains non-HTTPS asset URL");
+        bail!("release contains unsafe setup asset filename or URL");
     }
+    if let Some((ref name, ref url)) = portable
+        && (!is_safe_asset_name(name) || !is_https_url(url))
+    {
+        bail!("release contains unsafe portable asset filename or URL");
+    }
+    if !is_https_url(&checksums_url) || signature_url.as_deref().is_some_and(|u| !is_https_url(u)) {
+        bail!("release contains non-HTTPS checksum/signature URL");
+    }
+
+    let (installer_name, installer_url) = match installer {
+        Some((n, u)) => (Some(n), Some(u)),
+        None => (None, None),
+    };
+    let (portable_name, portable_url) = match portable {
+        Some((n, u)) => (Some(n), Some(u)),
+        None => (None, None),
+    };
 
     Ok(Some(UpdateInfo {
         version: parse_version(&release.tag_name)?,
@@ -173,9 +186,23 @@ pub async fn apply_update(client: &Client, info: &UpdateInfo, portable: bool) ->
     let sums_text = std::str::from_utf8(&sums_bytes).context("SHA256SUMS.txt is not UTF-8")?;
 
     let (asset_name, asset_url) = if portable {
-        (&info.portable_name, &info.portable_url)
+        (
+            info.portable_name
+                .as_deref()
+                .context("release missing portable .exe asset")?,
+            info.portable_url
+                .as_deref()
+                .context("release missing portable .exe URL")?,
+        )
     } else {
-        (&info.installer_name, &info.installer_url)
+        (
+            info.installer_name
+                .as_deref()
+                .context("release missing setup .exe asset")?,
+            info.installer_url
+                .as_deref()
+                .context("release missing setup .exe URL")?,
+        )
     };
     if !is_safe_asset_name(asset_name) {
         bail!("unsafe update asset filename: {asset_name}");
@@ -186,28 +213,9 @@ pub async fn apply_update(client: &Client, info: &UpdateInfo, portable: bool) ->
     verify_sha256(&payload, &expected)?;
 
     if portable {
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&payload))
-            .context("invalid portable update ZIP")?;
-        let entry = archive
-            .by_name("dank-tool.exe")
-            .context("portable ZIP missing dank-tool.exe")?;
-        if entry.size() > MAX_UPDATE_BYTES as u64 {
-            bail!(
-                "portable binary exceeds size limit ({} bytes)",
-                entry.size()
-            );
-        }
-        let mut new_bin = Vec::new();
-        std::io::Read::read_to_end(
-            &mut std::io::Read::take(entry, MAX_UPDATE_BYTES as u64 + 1),
-            &mut new_bin,
-        )?;
-        if new_bin.len() > MAX_UPDATE_BYTES {
-            bail!("portable binary exceeded size limit during extraction");
-        }
         let staged = exe_path.with_extension("exe.new");
         let backup = exe_path.with_extension("exe.old");
-        crate::state::atomic_write_bytes(&staged, &new_bin)?;
+        crate::state::atomic_write_bytes(&staged, &payload)?;
         if backup.exists() {
             let _ = fs::remove_file(&backup);
         }

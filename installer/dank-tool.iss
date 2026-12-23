@@ -1,6 +1,6 @@
 ; dank-tool v4 — Inno Setup 7.1.1 Installer Script
 #ifndef MyAppVersion
-  #define MyAppVersion "4.0.0"
+  #define MyAppVersion "4.0.1"
 #endif
 
 #define MyAppName "dank-tool"
