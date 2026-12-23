@@ -46,15 +46,15 @@ impl Theme {
             Self {
                 no_color: false,
                 bg_canvas: Color::Rgb(8, 8, 8),
-                bg_surface: Color::Rgb(15, 15, 16),
-                bg_elevated: Color::Rgb(24, 24, 26),
+                bg_surface: Color::Rgb(14, 14, 14),
+                bg_elevated: Color::Rgb(22, 22, 22),
                 bg_sel: Color::Rgb(42, 16, 19),
-                border_idle: Color::Rgb(48, 44, 45),
+                border_idle: Color::Rgb(48, 44, 44),
                 border_active: Color::Rgb(220, 48, 56),
                 accent: Color::Rgb(220, 48, 56),
                 accent_dim: Color::Rgb(118, 26, 32),
                 fg: Color::Rgb(238, 236, 236),
-                fg_dim: Color::Rgb(136, 132, 134),
+                fg_dim: Color::Rgb(138, 134, 134),
                 ok: Color::Rgb(70, 200, 130),
                 warn: Color::Rgb(235, 180, 75),
                 err: Color::Rgb(240, 82, 82),
@@ -215,5 +215,15 @@ mod tests {
             assert!(g.is_ascii(), "non-ASCII border glyph: {g}");
         }
         assert!(!border_set(false).top_left.is_ascii());
+    }
+
+    #[test]
+    fn no_color_theme_resets_colors_and_keeps_modifiers() {
+        let t = Theme::new(true);
+        assert_eq!(t.bg_canvas, Color::Reset);
+        assert_eq!(t.bg_surface, Color::Reset);
+        assert_eq!(t.accent, Color::Reset);
+        assert!(t.selected_style().add_modifier.contains(Modifier::REVERSED));
+        assert!(t.border_style(true).add_modifier.contains(Modifier::BOLD));
     }
 }

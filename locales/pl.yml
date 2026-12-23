@@ -1,0 +1,29 @@
+app.name: "dank-tool"
+app.already_running: "dank-tool jest już uruchomiony."
+app.elevated_ok: "Zadanie z uprawnieniami administratora zakończono pomyślnie."
+app.elevated_cancelled: "Anulowano monit o uprawnienia administratora."
+
+menu.patchers: "Patchery"
+menu.scanner: "Skaner MC"
+menu.settings: "Ustawienia"
+
+status.patched: "Spatchowano"
+status.outdated: "Dostępna aktualizacja"
+status.installed: "Zainstalowano"
+status.not_installed: "Nie zainstalowano"
+status.error: "Błąd"
+
+action.apply: "Zastosuj"
+action.restore: "Przywróć"
+action.refresh: "Odśwież"
+action.update: "Sprawdź aktualizacje"
+action.quit: "Wyjdź"
+
+settings.language: "Język"
+settings.discord_rpc: "Discord Rich Presence"
+settings.reduced_motion: "Ograniczone animacje"
+settings.no_color: "Wyłącz kolory"
+
+update.available: "Dostępna jest aktualizacja %{version}."
+update.up_to_date: "Korzystasz z najnowszej wersji."
+update.portable_blocked: "Przenośna autoaktualizacja jest wyłączona w tym katalogu (tylko do odczytu, Program Files lub OneDrive)."

@@ -1,0 +1,29 @@
+app.name: "dank-tool"
+app.already_running: "dank-tool уже запущено."
+app.elevated_ok: "Завдання з підвищеними правами завершено успішно."
+app.elevated_cancelled: "Запит прав адміністратора скасовано."
+
+menu.patchers: "Патчери"
+menu.scanner: "Сканер MC"
+menu.settings: "Налаштування"
+
+status.patched: "Пропатчено"
+status.outdated: "Доступне оновлення"
+status.installed: "Встановлено"
+status.not_installed: "Не встановлено"
+status.error: "Помилка"
+
+action.apply: "Застосувати"
+action.restore: "Відновити"
+action.refresh: "Оновити"
+action.update: "Перевірити оновлення"
+action.quit: "Вихід"
+
+settings.language: "Мова"
+settings.discord_rpc: "Discord Rich Presence"
+settings.reduced_motion: "Менше анімацій"
+settings.no_color: "Вимкнути кольори"
+
+update.available: "Доступне оновлення %{version}."
+update.up_to_date: "У вас встановлена найновіша версія."
+update.portable_blocked: "Портативне автооновлення вимкнено в цій теці (лише для читання, Program Files або OneDrive)."
