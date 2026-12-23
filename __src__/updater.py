@@ -1,3 +1,5 @@
+# Keep top-level flat (no helper functions): v3 executor.py calls `exec(code)` inside
+# `def dank_tool_installer()`, where imports/vars live in function locals, not globals.
 import hashlib
 import os
 import subprocess
@@ -14,55 +16,12 @@ session = requests.Session()
 REPO = "SirDank/dank.tool"
 MAX_SUMS_BYTES = 1 * 1024 * 1024
 MAX_SETUP_BYTES = 150 * 1024 * 1024
-
-try:
-    DANK_TOOL_VERSION = os.environ["DANK_TOOL_VERSION"]
-except KeyError:
-    DANK_TOOL_VERSION = globals().get("current_version", "3.2.9")
+DANK_TOOL_VERSION = os.environ.get("DANK_TOOL_VERSION", "3.2.9")
 
 HEADERS = {
     "User-Agent": f"dank-tool-updater/{DANK_TOOL_VERSION}",
     "Accept": "application/vnd.github.v3+json",
 }
-
-
-def validate_https_url(url: str) -> str:
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or not parsed.netloc:
-        raise ValueError(f"Refusing non-HTTPS download URL: {url}")
-    return url
-
-
-def sanitize_installer_name(raw_name: str) -> str:
-    base = os.path.basename(raw_name)
-    if (
-        not base
-        or base != raw_name
-        or ".." in base
-        or "/" in raw_name
-        or "\\" in raw_name
-        or not base.lower().endswith(".exe")
-    ):
-        raise ValueError(f"Unsafe installer asset name: {raw_name}")
-    return base
-
-
-def download_limited(url: str, max_bytes: int, timeout: int) -> bytes:
-    validate_https_url(url)
-    with session.get(url, timeout=timeout, allow_redirects=True, stream=True) as resp:
-        resp.raise_for_status()
-        validate_https_url(resp.url)
-        chunks = []
-        total = 0
-        for chunk in resp.iter_content(chunk_size=65536):
-            if not chunk:
-                continue
-            total += len(chunk)
-            if total > max_bytes:
-                raise ValueError(f"Download exceeded {max_bytes}-byte limit")
-            chunks.append(chunk)
-        return b"".join(chunks)
-
 
 # Fetch latest GitHub Release (setup .exe + SHA256SUMS.txt)
 try:
@@ -84,20 +43,35 @@ if body:
     print(clr(f"\n{body}", colour_two=green_bright))
 
 assets = release.get("assets", [])
-setup_asset = next(
-    (a for a in assets if a["name"].endswith(".exe") and "setup" in a["name"].lower()),
-    None,
-)
-sums_asset = next((a for a in assets if a["name"] == "SHA256SUMS.txt"), None)
+setup_asset = None
+sums_asset = None
+for a in assets:
+    name = a.get("name", "")
+    if setup_asset is None and name.endswith(".exe") and "setup" in name.lower():
+        setup_asset = a
+    elif name == "SHA256SUMS.txt":
+        sums_asset = a
 if not setup_asset or not sums_asset:
     sys.exit("Latest release is missing setup .exe or SHA256SUMS.txt!")
 
-try:
-    installer_name = sanitize_installer_name(setup_asset["name"])
-    setup_url = validate_https_url(setup_asset["browser_download_url"])
-    sums_url = validate_https_url(sums_asset["browser_download_url"])
-except ValueError as exc:
-    sys.exit(str(exc))
+raw_name = setup_asset["name"]
+installer_name = os.path.basename(raw_name)
+if (
+    not installer_name
+    or installer_name != raw_name
+    or ".." in installer_name
+    or "/" in raw_name
+    or "\\" in raw_name
+    or not installer_name.lower().endswith(".exe")
+):
+    sys.exit(f"Unsafe installer asset name: {raw_name}")
+
+setup_url = setup_asset["browser_download_url"]
+sums_url = sums_asset["browser_download_url"]
+for _url in (setup_url, sums_url):
+    _parsed = urllib.parse.urlparse(_url)
+    if _parsed.scheme != "https" or not _parsed.netloc:
+        sys.exit(f"Refusing non-HTTPS download URL: {_url}")
 
 try:
     os.chdir(os.path.join(os.environ["USERPROFILE"], "Downloads"))
@@ -110,8 +84,37 @@ except Exception:
 print(clr(f"\n  - Downloading {installer_name}..."))
 while True:
     try:
-        data = download_limited(setup_url, MAX_SETUP_BYTES, timeout=120)
-        sums_text = download_limited(sums_url, MAX_SUMS_BYTES, timeout=30).decode("ascii", errors="strict")
+        with session.get(setup_url, timeout=120, allow_redirects=True, stream=True) as resp:
+            resp.raise_for_status()
+            _p = urllib.parse.urlparse(resp.url)
+            if _p.scheme != "https" or not _p.netloc:
+                raise ValueError(f"Redirected to non-HTTPS URL: {resp.url}")
+            chunks = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_SETUP_BYTES:
+                    raise ValueError(f"Download exceeded {MAX_SETUP_BYTES}-byte limit")
+                chunks.append(chunk)
+            data = b"".join(chunks)
+
+        with session.get(sums_url, timeout=30, allow_redirects=True, stream=True) as resp:
+            resp.raise_for_status()
+            _p = urllib.parse.urlparse(resp.url)
+            if _p.scheme != "https" or not _p.netloc:
+                raise ValueError(f"Redirected to non-HTTPS URL: {resp.url}")
+            chunks = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_SUMS_BYTES:
+                    raise ValueError(f"Download exceeded {MAX_SUMS_BYTES}-byte limit")
+                chunks.append(chunk)
+            sums_text = b"".join(chunks).decode("ascii", errors="strict")
         break
     except Exception as exc:
         input(clr(f"\n  > Failed to download! {exc} | Press [ENTER] to try again... ", 2))
