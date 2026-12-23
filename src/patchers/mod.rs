@@ -141,7 +141,10 @@ pub fn extract_zip_archive_with_options<R: io::Read + io::Seek>(
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
         let Some(rel_path) = entry.enclosed_name() else {
-            bail!("unsafe ZIP entry path rejected: {}", entry.name());
+            bail!(
+                "unsafe ZIP entry path rejected: {}",
+                entry.name().unwrap_or_default()
+            );
         };
         let target_rel: PathBuf = if strip_root {
             let mut comps = rel_path.components();

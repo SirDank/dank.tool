@@ -117,7 +117,10 @@ fn extract_zip_strip_root(zip_bytes: &[u8], dest: &Path) -> Result<usize> {
     for i in 0..archive.len() {
         let entry = archive.by_index(i)?;
         let Some(enc) = entry.enclosed_name() else {
-            bail!("unsafe ZIP entry path rejected: {}", entry.name());
+            bail!(
+                "unsafe ZIP entry path rejected: {}",
+                entry.name().unwrap_or_default()
+            );
         };
         let mut comps = enc.components();
         if let Some(first) = comps.next() {
