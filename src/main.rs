@@ -63,15 +63,138 @@ fn redact_ipv4(input: &str) -> String {
     out
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(any(not(debug_assertions), test))]
+fn redact_ipv6(input: &str) -> String {
+    use std::net::Ipv6Addr;
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let prev_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b':');
+        if prev_ok && (b.is_ascii_hexdigit() || b == b':') {
+            let mut j = i;
+            while j < bytes.len() && (bytes[j].is_ascii_hexdigit() || bytes[j] == b':') {
+                j += 1;
+            }
+            let cand = &input[i..j];
+            let has_double = cand.contains("::");
+            let colons = cand.bytes().filter(|&c| c == b':').count();
+            let has_digit = cand.bytes().any(|c| c.is_ascii_digit());
+            let mut end = j;
+            // Strip optional zone ID suffix (e.g., fe80::1%eth0 or fe80::1%12).
+            if end < bytes.len() && bytes[end] == b'%' {
+                let zstart = end + 1;
+                let mut zend = zstart;
+                while zend < bytes.len()
+                    && (bytes[zend].is_ascii_alphanumeric() || matches!(bytes[zend], b'_' | b'-'))
+                {
+                    zend += 1;
+                }
+                if zend > zstart {
+                    end = zend;
+                }
+            }
+            let next_ok =
+                end == bytes.len() || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b':');
+            let plausible =
+                cand != "::" && ((has_double && (has_digit || colons >= 3)) || colons == 7);
+            if next_ok && plausible && cand.parse::<Ipv6Addr>().is_ok() {
+                out.push_str("<ip>");
+                i = end;
+                continue;
+            }
+            out.push_str(cand);
+            i = j;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[cfg(any(not(debug_assertions), test))]
+fn replace_ascii_ci(input: &str, needle: &str, replacement: &str, word_bound: bool) -> String {
+    if needle.is_empty() {
+        return input.to_string();
+    }
+    let hay = input.to_ascii_lowercase();
+    let ndl = needle.to_ascii_lowercase();
+    let nlen = ndl.len();
+    if hay.len() < nlen {
+        return input.to_string();
+    }
+    let hbytes = hay.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+    while pos <= hay.len() - nlen {
+        if hay.is_char_boundary(pos)
+            && hay.is_char_boundary(pos + nlen)
+            && input.is_char_boundary(pos)
+            && input.is_char_boundary(pos + nlen)
+            && &hay[pos..pos + nlen] == ndl.as_str()
+        {
+            let ok = if word_bound {
+                let left_ok = pos == 0 || !hbytes[pos - 1].is_ascii_alphanumeric();
+                let right_ok =
+                    pos + nlen == hbytes.len() || !hbytes[pos + nlen].is_ascii_alphanumeric();
+                left_ok && right_ok
+            } else {
+                true
+            };
+            if ok {
+                out.push_str(replacement);
+                pos += nlen;
+                continue;
+            }
+        }
+        let ch = input[pos..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        pos += ch.len_utf8();
+    }
+    if pos < input.len() {
+        out.push_str(&input[pos..]);
+    }
+    out
+}
+
+#[cfg(any(not(debug_assertions), test))]
 fn scrub_sentry_text(s: &mut String, profile: &str, user: &str) {
     if !profile.is_empty() {
-        *s = s.replace(profile, "%USERPROFILE%");
+        let p_bs = profile.replace('/', "\\");
+        let p_fs = profile.replace('\\', "/");
+        let mut next = replace_ascii_ci(s, &p_bs, "%USERPROFILE%", false);
+        if p_fs != p_bs {
+            next = replace_ascii_ci(&next, &p_fs, "%USERPROFILE%", false);
+        }
+        *s = next;
     }
     if !user.is_empty() {
-        *s = s.replace(user, "<user>");
+        let word_bound = user.len() < 3;
+        *s = replace_ascii_ci(s, user, "<user>", word_bound);
     }
     *s = redact_ipv4(s);
+    *s = redact_ipv6(s);
+}
+
+#[cfg(not(debug_assertions))]
+fn scrub_json_value(v: &mut serde_json::Value, profile: &str, user: &str) {
+    match v {
+        serde_json::Value::String(s) => scrub_sentry_text(s, profile, user),
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                scrub_json_value(item, profile, user);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values_mut() {
+                scrub_json_value(val, profile, user);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Returns a persisted random 128-bit hex install ID (no hardware ID, hostname, or PII)
@@ -118,10 +241,49 @@ fn init_sentry(data_dir: &std::path::Path) -> Option<sentry::ClientInitGuard> {
                 if let Some(ref mut val) = exc.value {
                     scrub_sentry_text(val, &profile, &user);
                 }
+                if let Some(ref mut st) = exc.stacktrace {
+                    for frame in &mut st.frames {
+                        if let Some(ref mut f) = frame.filename {
+                            scrub_sentry_text(f, &profile, &user);
+                        }
+                        if let Some(ref mut p) = frame.abs_path {
+                            scrub_sentry_text(p, &profile, &user);
+                        }
+                    }
+                }
             }
             for bc in &mut event.breadcrumbs.values {
                 if let Some(ref mut msg) = bc.message {
                     scrub_sentry_text(msg, &profile, &user);
+                }
+                for val in bc.data.values_mut() {
+                    scrub_json_value(val, &profile, &user);
+                }
+            }
+            for val in event.tags.values_mut() {
+                scrub_sentry_text(val, &profile, &user);
+            }
+            for val in event.extra.values_mut() {
+                scrub_json_value(val, &profile, &user);
+            }
+            for ctx in event.contexts.values_mut() {
+                if let sentry::protocol::Context::Other(map) = ctx {
+                    for val in map.values_mut() {
+                        scrub_json_value(val, &profile, &user);
+                    }
+                }
+            }
+            if let Some(ref mut req) = event.request {
+                if let Some(ref mut q) = req.query_string {
+                    scrub_sentry_text(q, &profile, &user);
+                }
+                if req.url.as_ref().is_some_and(|u| {
+                    let raw = u.as_str();
+                    let mut scrubbed = raw.to_string();
+                    scrub_sentry_text(&mut scrubbed, &profile, &user);
+                    scrubbed != raw
+                }) {
+                    req.url = None;
                 }
             }
             event.server_name = None;
@@ -158,8 +320,12 @@ fn main() -> Result<()> {
     let _sentry = init_sentry(&data_dir);
 
     infra::updater::cleanup_old_exe();
-    let settings = config::load_settings(&data_dir);
-    rust_i18n::set_locale(&settings.language);
+    let mut settings = config::load_settings(&data_dir);
+    let active_locale = config::normalize_locale(&settings.language);
+    if settings.language != active_locale {
+        settings.language = active_locale.into();
+    }
+    rust_i18n::set_locale(active_locale);
 
     let parsed = cli::Cli::parse();
     if parsed.command.is_some() {
@@ -260,10 +426,15 @@ async fn async_main(
                 settings,
                 log_tx,
             };
-            let report = p.apply(&ctx, dry_run).await?;
-            while let Ok(line) = log_rx.try_recv() {
-                println!("{line}");
-            }
+            let drain = tokio::spawn(async move {
+                while let Some(line) = log_rx.recv().await {
+                    println!("{line}");
+                }
+            });
+            let report = p.apply(&ctx, dry_run).await;
+            drop(ctx);
+            let _ = drain.await;
+            let report = report?;
             println!("{}", report.summary);
             for w in report.warnings {
                 eprintln!("WARN: {w}");
@@ -279,10 +450,15 @@ async fn async_main(
                 settings,
                 log_tx,
             };
-            let report = p.restore(&ctx).await?;
-            while let Ok(line) = log_rx.try_recv() {
-                println!("{line}");
-            }
+            let drain = tokio::spawn(async move {
+                while let Some(line) = log_rx.recv().await {
+                    println!("{line}");
+                }
+            });
+            let report = p.restore(&ctx).await;
+            drop(ctx);
+            let _ = drain.await;
+            let report = report?;
             println!("{}", report.summary);
         }
         Some(cli::Commands::Scan {
@@ -339,7 +515,11 @@ async fn async_main(
                     scanner::ScanEvent::Progress(_) => {}
                 }
             }
-            let _ = task.await;
+            match task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(e) => return Err(anyhow::anyhow!("scan task failed: {e}")),
+            }
             if let Some(path) = export {
                 let body = format_scan_export(&path, &found)?;
                 std::fs::write(&path, body)?;
@@ -374,7 +554,15 @@ async fn async_main(
             }
             Some(cli::SettingsAction::Set { key, value }) => {
                 match key.as_str() {
-                    "language" => settings.language = value,
+                    "language" => {
+                        if !config::SUPPORTED_LOCALES.contains(&value.as_str()) {
+                            anyhow::bail!(
+                                "unsupported language '{value}' (expected one of: {})",
+                                config::SUPPORTED_LOCALES.join(", ")
+                            );
+                        }
+                        settings.language = value;
+                    }
                     "discord_rpc" => settings.discord_rpc = value.parse()?,
                     "reduced_motion" => settings.reduced_motion = value.parse()?,
                     "no_color" => settings.no_color = value.parse()?,
@@ -401,10 +589,19 @@ pub(crate) fn format_scan_export(
     match ext.as_str() {
         "csv" => {
             let esc = |s: &str| {
-                if s.contains([',', '"', '\n', '\r']) {
-                    format!("\"{}\"", s.replace('"', "\"\""))
+                let needs_formula_guard = s
+                    .chars()
+                    .next()
+                    .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'));
+                let guarded = if needs_formula_guard {
+                    format!("'{s}")
                 } else {
                     s.to_string()
+                };
+                if guarded.contains([',', '"', '\n', '\r']) {
+                    format!("\"{}\"", guarded.replace('"', "\"\""))
+                } else {
+                    guarded
                 }
             };
             let mut out = String::from(
@@ -501,7 +698,49 @@ mod tests {
     }
 
     #[test]
-    fn all_eight_locales_have_key_parity_with_en() {
+    fn sentry_scrubbing_handles_case_slashes_ipv6_and_short_users() {
+        let mut msg = String::from(
+            "failed C:/users/alice/app c:\\Users\\Alice\\file from fe80::1%eth0 and 2001:db8::1",
+        );
+        scrub_sentry_text(&mut msg, r"C:\Users\Alice", "Alice");
+        assert!(!msg.to_ascii_lowercase().contains("alice"));
+        assert!(!msg.contains("fe80::1"));
+        assert!(!msg.contains("2001:db8::1"));
+        assert!(msg.contains("%USERPROFILE%"));
+        assert!(msg.contains("<ip>"));
+
+        let mut short = String::from("already failed for al in std::fs");
+        scrub_sentry_text(&mut short, "", "al");
+        assert_eq!(short, "already failed for <user> in std::fs");
+    }
+
+    #[test]
+    fn csv_export_neutralizes_formula_injection() {
+        let srv = scanner::protocol::McServer {
+            ip: "1.2.3.4".into(),
+            port: 25565,
+            edition: scanner::protocol::Edition::Java,
+            version: "=cmd|' /C calc'!A0".into(),
+            players_online: 0,
+            players_max: 10,
+            latency_ms: 15,
+            motd: "+SUM(1,2)".into(),
+            gamemode: None,
+            map_name: None,
+            country: None,
+            city: None,
+            org: Some("@evil".into()),
+            domain: None,
+            discovered_at: 0,
+        };
+        let csv = format_scan_export("out.csv", &[srv]).unwrap();
+        assert!(csv.contains("'=cmd|' /C calc'!A0"));
+        assert!(csv.contains("'@evil"));
+        assert!(csv.contains("\"'+SUM(1,2)\""));
+    }
+
+    #[test]
+    fn all_locales_have_key_parity_with_en() {
         let parse_entries = |text: &str| -> BTreeMap<String, BTreeSet<String>> {
             text.lines()
                 .filter_map(|l| l.split_once(':'))
@@ -527,10 +766,13 @@ mod tests {
             ("es", include_str!("../locales/es.yml")),
             ("pt-BR", include_str!("../locales/pt-BR.yml")),
             ("ru", include_str!("../locales/ru.yml")),
-            ("zh-CN", include_str!("../locales/zh-CN.yml")),
             ("de", include_str!("../locales/de.yml")),
             ("fr", include_str!("../locales/fr.yml")),
             ("tr", include_str!("../locales/tr.yml")),
+            ("it", include_str!("../locales/it.yml")),
+            ("uk", include_str!("../locales/uk.yml")),
+            ("pl", include_str!("../locales/pl.yml")),
+            ("vi", include_str!("../locales/vi.yml")),
         ] {
             let parsed = parse_entries(body);
             assert_eq!(

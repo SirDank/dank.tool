@@ -22,13 +22,19 @@ impl RpcHandle {
             let mut client: Option<DiscordIpcClient> = None;
             let mut last_state = String::from("on the main menu");
             let mut backoff = Duration::from_secs(5);
+            let mut next_connect = std::time::Instant::now();
             let start_ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
 
             loop {
-                match rx.recv_timeout(backoff) {
+                let wait = if client.is_none() {
+                    next_connect.saturating_duration_since(std::time::Instant::now())
+                } else {
+                    backoff
+                };
+                match rx.recv_timeout(wait) {
                     Ok(RpcCmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                         if let Some(mut c) = client.take() {
                             let _ = c.close();
@@ -42,11 +48,15 @@ impl RpcHandle {
                 }
 
                 if client.is_none() {
+                    if std::time::Instant::now() < next_connect {
+                        continue;
+                    }
                     let mut c = DiscordIpcClient::new(DISCORD_APP_ID);
                     if c.connect().is_ok() {
                         client = Some(c);
                         backoff = Duration::from_secs(5);
                     } else {
+                        next_connect = std::time::Instant::now() + backoff;
                         backoff = (backoff * 2).min(Duration::from_secs(60));
                         continue;
                     }
@@ -61,6 +71,7 @@ impl RpcHandle {
                     if c.set_activity(payload).is_err() {
                         let _ = c.close();
                         client = None;
+                        next_connect = std::time::Instant::now() + Duration::from_secs(10);
                         backoff = Duration::from_secs(10);
                     }
                 }

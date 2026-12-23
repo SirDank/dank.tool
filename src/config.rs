@@ -29,25 +29,33 @@ impl Default for Settings {
     }
 }
 
-pub fn detect_locale() -> String {
-    const SUPPORTED: &[&str] = &["en", "es", "pt-BR", "ru", "zh-CN", "de", "fr", "tr"];
-    let raw = sys_locale::get_locale().unwrap_or_else(|| "en".into());
-    if let Some(exact) = SUPPORTED.iter().find(|l| l.eq_ignore_ascii_case(&raw)) {
-        return (*exact).into();
+pub const SUPPORTED_LOCALES: &[&str] = &[
+    "en", "es", "pt-BR", "ru", "de", "fr", "tr", "it", "uk", "pl", "vi",
+];
+
+/// Maps a locale string to one of `SUPPORTED_LOCALES`, falling back to `"en"`.
+pub fn normalize_locale(raw: &str) -> &'static str {
+    let trimmed = raw.trim();
+    if let Some(exact) = SUPPORTED_LOCALES
+        .iter()
+        .find(|l| l.eq_ignore_ascii_case(trimmed))
+    {
+        return exact;
     }
-    let prefix = raw.split(['-', '_']).next().unwrap_or("en");
+    let prefix = trimmed.split(['-', '_']).next().unwrap_or("en");
     if prefix.eq_ignore_ascii_case("pt") {
-        return "pt-BR".into();
+        return "pt-BR";
     }
-    if prefix.eq_ignore_ascii_case("zh") {
-        return "zh-CN".into();
-    }
-    SUPPORTED
+    SUPPORTED_LOCALES
         .iter()
         .find(|l| l.eq_ignore_ascii_case(prefix))
         .copied()
         .unwrap_or("en")
-        .into()
+}
+
+pub fn detect_locale() -> String {
+    let raw = sys_locale::get_locale().unwrap_or_else(|| "en".into());
+    normalize_locale(&raw).into()
 }
 
 pub fn exe_dir() -> PathBuf {
@@ -132,5 +140,23 @@ mod tests {
         assert!(!loaded.discord_rpc);
         assert!(loaded.reduced_motion);
         assert!(loaded.ascii_borders);
+    }
+
+    #[test]
+    fn normalize_locale_maps_prefixes_and_falls_back() {
+        assert_eq!(normalize_locale("en"), "en");
+        assert_eq!(normalize_locale(" DE-at "), "de");
+        assert_eq!(normalize_locale("pt_PT"), "pt-BR");
+        assert_eq!(normalize_locale("pt-BR"), "pt-BR");
+        assert_eq!(normalize_locale("zh_TW"), "en");
+        assert_eq!(normalize_locale("ru_RU"), "ru");
+        assert_eq!(normalize_locale("fr-CA"), "fr");
+        assert_eq!(normalize_locale("tr-TR"), "tr");
+        assert_eq!(normalize_locale("it-IT"), "it");
+        assert_eq!(normalize_locale("uk_UA"), "uk");
+        assert_eq!(normalize_locale("pl-PL"), "pl");
+        assert_eq!(normalize_locale("vi_VN"), "vi");
+        assert_eq!(normalize_locale("xx-YY"), "en");
+        assert_eq!(normalize_locale(""), "en");
     }
 }
