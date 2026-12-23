@@ -38,18 +38,22 @@ jobs:
           }
           sentry-cli debug-files upload --include-sources target\release\dank_tool.pdb
 
-      - name: Install pinned Inno Setup 7.1.1
+      - name: Install latest Inno Setup
         shell: pwsh
-        env:
-          INNOSETUP_SHA256: ${{ vars.INNOSETUP_7_1_1_SHA256 }}
         run: |
-          $url = "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1.exe"
-          $out = "$env:RUNNER_TEMP\innosetup-7.1.1.exe"
-          Invoke-WebRequest -Uri $url -OutFile $out
-          if ($env:INNOSETUP_SHA256) {
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/jrsoftware/issrc/releases/latest" -Headers @{ "User-Agent" = "dank-tool-release" }
+          $asset = $release.assets | Where-Object { $_.name -match '^innosetup-.*\.exe$' } | Select-Object -First 1
+          if (-not $asset) {
+            throw "No innosetup-*.exe asset found in latest jrsoftware/issrc release ($($release.tag_name))"
+          }
+          $out = Join-Path $env:RUNNER_TEMP $asset.name
+          Write-Host "Downloading $($asset.name) from $($release.tag_name)..."
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $out
+          if ($asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
+            $expected = $Matches[1].ToLower()
             $actual = (Get-FileHash $out -Algorithm SHA256).Hash.ToLower()
-            if ($actual -ne $env:INNOSETUP_SHA256.ToLower()) {
-              throw "Inno Setup SHA-256 mismatch: expected $env:INNOSETUP_SHA256, got $actual"
+            if ($actual -ne $expected) {
+              throw "Inno Setup SHA-256 mismatch for $($asset.name): expected $expected, got $actual"
             }
           }
           Start-Process -FilePath $out -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/SP-" -Wait
@@ -58,8 +62,15 @@ jobs:
         shell: pwsh
         run: |
           $ver = "${{ github.ref_name }}".TrimStart('v')
-          $iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 7\ISCC.exe"
-          if (-not (Test-Path $iscc)) { $iscc = "${env:ProgramFiles}\Inno Setup 7\ISCC.exe" }
+          $iscc = @(
+            "$env:LOCALAPPDATA\Programs\Inno Setup *"
+            "${env:ProgramFiles}\Inno Setup *"
+            "${env:ProgramFiles(x86)}\Inno Setup *"
+          ) | ForEach-Object { Join-Path $_ "ISCC.exe" } |
+            ForEach-Object { Get-Item -Path $_ -ErrorAction SilentlyContinue } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $iscc) { throw "ISCC.exe not found after installing Inno Setup" }
           & $iscc "/DMyAppVersion=$ver" installer\dank-tool.iss
 
           $port = "dist\portable"
@@ -73,14 +84,13 @@ jobs:
             ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
             Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ascii
 
-      - name: Sign SHA256SUMS.txt with Ed25519 (optional)
+      - name: Sign SHA256SUMS.txt with Ed25519
         env:
           UPDATE_SIGNING_KEY_HEX: ${{ secrets.UPDATE_SIGNING_KEY_HEX }}
         shell: pwsh
         run: |
           if (-not $env:UPDATE_SIGNING_KEY_HEX) {
-            Write-Host "UPDATE_SIGNING_KEY_HEX not set; skipping SHA256SUMS.txt.sig"
-            exit 0
+            throw "UPDATE_SIGNING_KEY_HEX secret is required (dank-tool self-updates fail closed without SHA256SUMS.txt.sig)"
           }
           node -e "const fs=require('fs'),c=require('crypto');const seed=Buffer.from(process.env.UPDATE_SIGNING_KEY_HEX.trim(),'hex');if(seed.length!==32)throw new Error('UPDATE_SIGNING_KEY_HEX must be 32 bytes hex');const pkcs8=Buffer.concat([Buffer.from('302e020100300506032b657004220420','hex'),seed]);const key=c.createPrivateKey({key:pkcs8,format:'der',type:'pkcs8'});const sig=c.sign(null,fs.readFileSync('dist/SHA256SUMS.txt'),key);fs.writeFileSync('dist/SHA256SUMS.txt.sig',sig);console.log('Wrote dist/SHA256SUMS.txt.sig ('+sig.length+' bytes)');"
 

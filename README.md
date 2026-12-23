@@ -14,7 +14,7 @@ Windows x86_64 software patcher platform & high-speed pure-`tokio` Minecraft ser
   - `mas` — visible elevated launch of `get.activated.win`
   - `winrar` / `revo` — bundled key/license installers with SHA-256 backup/restore
 - **Pure-`tokio` MC Scanner**: Java 26.x single-connect SLP (`779`/`47`, `SO_LINGER(0)`) + Bedrock BIG-endian RakNet (`SIO_UDP_CONNRESET`/`SIO_UDP_NETRESET` off) + NetherNet plaintext HTTP `GET /v1/join` + local DB-IP Lite MMDB GeoIP (CC BY 4.0) + SQLite (`bundled`, WAL + OneDrive/UNC `DELETE` fallback).
-- **8 LTR Locales**: `en`, `es`, `pt-BR`, `ru`, `zh-CN`, `de`, `fr`, `tr`.
+- **11 LTR Locales**: `en`, `es`, `pt-BR`, `ru`, `de`, `fr`, `tr`, `it`, `uk`, `pl`, `vi`.
 - **Portable Mode**: place an empty `portable.flag` beside `dank-tool.exe` to keep all data under `./data/`.
 
 ## CLI Usage

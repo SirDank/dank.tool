@@ -56,6 +56,10 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "german"; MessagesFile: "compiler:Languages\German.isl"
 Name: "french"; MessagesFile: "compiler:Languages\French.isl"
 Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
+Name: "italian"; MessagesFile: "compiler:Languages\Italian.isl"
+Name: "ukrainian"; MessagesFile: "compiler:Languages\Ukrainian.isl"
+Name: "polish"; MessagesFile: "compiler:Languages\Polish.isl"
+; Note: Inno Setup 7 does not ship Vietnamese.isl; installer falls back to English for `vi`.
 
 [CustomMessages]
 GithubHint=Star the GitHub repo!
@@ -166,7 +170,7 @@ Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environmen
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
-Filename: "{cmd}"; Parameters: "/C taskkill /f /t /im {#MyAppExeName} >nul 2>&1"; RunOnceId: "StopDankTool"
+Filename: "{cmd}"; Parameters: "/C taskkill /f /t /im {#MyAppExeName} >nul 2>&1"; Flags: runhidden; RunOnceId: "StopDankTool"
 
 [Code]
 function InitializeSetup(): Boolean;
@@ -174,7 +178,7 @@ var
   Retries: Integer;
 begin
   // Poll briefly so a self-updating dank-tool.exe (or legacy v3 dank.tool.exe) finishes exiting cleanly.
-  for Retries := 0 to 15 do
+  for Retries := 0 to 24 do
   begin
     if not CheckForMutexes('DankToolAppMutex,Global\DankToolAppMutex') then
       break;
@@ -185,14 +189,30 @@ end;
 
 function NeedsAddPath(Param: String): Boolean;
 var
-  OrigPath: String;
+  OrigPath, Target, Entry, Rest: String;
+  SepPos: Integer;
 begin
   if not RegQueryStringValue(HKEY_LOCAL_MACHINE, 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment', 'Path', OrigPath) then
   begin
     Result := True;
     exit;
   end;
-  Result := Pos(';' + Uppercase(Param) + ';', ';' + Uppercase(OrigPath) + ';') = 0;
+  Target := Uppercase(RemoveBackslashUnlessRoot(Trim(Param)));
+  Rest := OrigPath + ';';
+  Result := True;
+  while Length(Rest) > 0 do
+  begin
+    SepPos := Pos(';', Rest);
+    if SepPos = 0 then
+      Break;
+    Entry := Uppercase(RemoveBackslashUnlessRoot(Trim(Copy(Rest, 1, SepPos - 1))));
+    Delete(Rest, 1, SepPos);
+    if Entry = Target then
+    begin
+      Result := False;
+      exit;
+    end;
+  end;
 end;
 
 procedure GithubClick(Sender: TObject);

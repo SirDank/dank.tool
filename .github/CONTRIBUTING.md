@@ -23,5 +23,5 @@ cargo tree -d
 - Never reverse-engineer commercial licensing, write cracks, or commit crack binaries.
 - Pin singular `tauri-winrt-notification` (never plural typosquats).
 - Keep `panic = "unwind"` in `[profile.release]` and `sentry` `default-features = false`.
-- Keep locale keys and `%{placeholder}` tokens in sync across all 8 files in `locales/`.
+- Keep locale keys and `%{placeholder}` tokens in sync across all 11 files in `locales/`.
 - Route non-interactive patcher subprocesses through `patchers::run_child_with_timeout`.
