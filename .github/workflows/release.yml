@@ -105,7 +105,7 @@ jobs:
           node -e "const fs=require('fs'),c=require('crypto');const seed=Buffer.from(process.env.UPDATE_SIGNING_KEY_HEX.trim(),'hex');if(seed.length!==32)throw new Error('UPDATE_SIGNING_KEY_HEX must be 32 bytes hex');const pkcs8=Buffer.concat([Buffer.from('302e020100300506032b657004220420','hex'),seed]);const key=c.createPrivateKey({key:pkcs8,format:'der',type:'pkcs8'});const sig=c.sign(null,fs.readFileSync('dist/SHA256SUMS.txt'),key);fs.writeFileSync('dist/SHA256SUMS.txt.sig',sig);console.log('Wrote dist/SHA256SUMS.txt.sig ('+sig.length+' bytes)');"
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/dank-tool-setup-*.exe
