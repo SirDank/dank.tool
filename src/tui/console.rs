@@ -16,11 +16,15 @@ pub struct ConsoleGuard {
     out_mode: Option<u32>,
 }
 
+#[cfg(windows)]
+const ENABLE_QUICK_EDIT_MODE: u32 = 0x0040;
+
 impl ConsoleGuard {
     pub fn enter() -> Self {
         #[cfg(windows)]
         {
-            const ENABLE_QUICK_EDIT_MODE: u32 = 0x0040;
+            // SAFETY: Win32 console handle queries and mode updates on valid standard handles;
+            // `im`/`om` are initialized stack locals passed by mutable pointer.
             let (in_mode, out_mode) = unsafe {
                 let h_in = GetStdHandle(STD_INPUT_HANDLE);
                 let h_out = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -50,8 +54,8 @@ impl ConsoleGuard {
     /// Re-asserts VT + mouse + QuickEdit-off modes (mitigates WT 1.21+ #19674 & child exits).
     pub fn reassert(&self) {
         #[cfg(windows)]
+        // SAFETY: Queries and updates standard console handles using initialized stack locals.
         unsafe {
-            const ENABLE_QUICK_EDIT_MODE: u32 = 0x0040;
             let h_in = GetStdHandle(STD_INPUT_HANDLE);
             let h_out = GetStdHandle(STD_OUTPUT_HANDLE);
             let mut im = 0u32;
@@ -75,6 +79,7 @@ impl ConsoleGuard {
 impl Drop for ConsoleGuard {
     fn drop(&mut self) {
         #[cfg(windows)]
+        // SAFETY: Restores the exact console modes previously read from standard handles.
         unsafe {
             if let Some(im) = self.in_mode {
                 let _ = SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), im);

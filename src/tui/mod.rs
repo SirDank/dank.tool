@@ -1,5 +1,7 @@
 mod console;
+mod modals;
 mod theme;
+mod views;
 
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
@@ -8,17 +10,12 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, Borders, Cell, Clear, Gauge, List, ListItem, ListState, Paragraph, Row, Sparkline,
-    Table, Wrap,
-};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::Style;
+use ratatui::widgets::Block;
 use ratatui::{Frame, Terminal};
-use rust_i18n::t;
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tachyonfx::{EffectRenderer, Interpolation, fx};
@@ -28,13 +25,13 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{self, Settings};
 use crate::elevation;
 use crate::infra::{self, github, rpc::RpcHandle};
-use crate::patchers::{self, Category, PatchContext, PatchStatus, Patcher};
+use crate::patchers::{self, PatchContext, PatchStatus, Patcher};
 use crate::scanner::{
     self, ScanConfig, ScanEvent, ScanProgress, protocol::Edition, protocol::McServer,
 };
-use theme::{Theme, border_set, should_use_ascii_borders};
+use theme::{Theme, should_use_ascii_borders};
 
-const LOCALES: &[&str] = &["en", "es", "pt-BR", "ru", "zh-CN", "de", "fr", "tr"];
+use crate::config::SUPPORTED_LOCALES as LOCALES;
 const SCAN_COUNTS: &[usize] = &[500, 1000, 5000, 10_000];
 const TOAST_TTL: Duration = Duration::from_secs(4);
 const SPARKLINE_CAP: usize = 60;
@@ -153,6 +150,9 @@ enum BgMsg {
     PatchErr(String),
     MasReady(PathBuf),
     Scan(ScanEvent),
+    ScanErr(String),
+    DbLoaded(Vec<McServer>),
+    DbErr(String),
 }
 
 struct App {
@@ -168,6 +168,7 @@ struct App {
     palette_query: String,
     palette_cursor: usize,
     pending_inline_mas: Option<PathBuf>,
+    pending_bg_sync: Option<bool>,
     log_mode: LogMode,
     log_scroll: usize,
     logs: Vec<String>,
@@ -187,16 +188,58 @@ struct App {
     scan_count_idx: usize,
     scan_sort: ScanSort,
     scan_running: bool,
+    scan_started: Option<Instant>,
     scan_cancel: Option<CancellationToken>,
     scan_progress: ScanProgress,
     scan_pps_hist: VecDeque<u64>,
     scan_results: Vec<McServer>,
+    scan_selected: usize,
+    scan_dirty: bool,
+    header_tab_rects: [Rect; 3],
     log_tx: mpsc::Sender<String>,
     log_rx: mpsc::Receiver<String>,
     bg_tx: mpsc::Sender<BgMsg>,
     bg_rx: mpsc::Receiver<BgMsg>,
     rpc: Option<RpcHandle>,
     should_quit: bool,
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn write_osc52_clipboard(text: &str) -> io::Result<()> {
+    let encoded = encode_base64(text.as_bytes());
+    let mut out = io::stdout();
+    write!(out, "\x1b]52;c;{encoded}\x07")?;
+    out.flush()
+}
+
+fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
+    col >= rect.x
+        && col < rect.x.saturating_add(rect.width)
+        && row >= rect.y
+        && row < rect.y.saturating_add(rect.height)
 }
 
 impl App {
@@ -240,6 +283,7 @@ impl App {
             palette_query: String::new(),
             palette_cursor: 0,
             pending_inline_mas: None,
+            pending_bg_sync: None,
             log_mode: LogMode::Compact,
             log_scroll: 0,
             logs: vec![format!("dank-tool v{} ready", env!("CARGO_PKG_VERSION"))],
@@ -259,6 +303,7 @@ impl App {
             scan_count_idx: 0,
             scan_sort: ScanSort::Recent,
             scan_running: false,
+            scan_started: None,
             scan_cancel: None,
             scan_progress: ScanProgress {
                 total: 0,
@@ -268,6 +313,9 @@ impl App {
             },
             scan_pps_hist: VecDeque::with_capacity(SPARKLINE_CAP),
             scan_results: Vec::new(),
+            scan_selected: 0,
+            scan_dirty: false,
+            header_tab_rects: [Rect::default(); 3],
             log_tx,
             log_rx,
             bg_tx,
@@ -383,8 +431,7 @@ impl App {
         self.palette_cursor = 0;
         match action {
             PaletteAction::SwitchTab(t) => {
-                self.tab = t;
-                self.trigger_transition(220);
+                self.switch_tab(t);
             }
             PaletteAction::SelectPatcher(id) => {
                 self.tab = Tab::Patchers;
@@ -425,6 +472,7 @@ impl App {
             PaletteAction::ToggleNoColor => {
                 self.settings.no_color = !self.settings.no_color;
                 self.theme = Theme::new(self.settings.no_color);
+                self.pending_bg_sync = Some(!self.settings.no_color);
                 let _ = config::save_settings(&self.data_dir, &self.settings);
             }
         }
@@ -450,7 +498,6 @@ impl App {
                     log_tx,
                 };
                 let status = p.detect(&ctx).await;
-                // Emit local detection immediately (~5ms) so home renders populated after intro.
                 let _ = bg_tx.send(BgMsg::DetectedStatus(idx, status)).await;
                 if let Some(r) = repo {
                     let date = github::latest_commit_date(&client, &data_dir, r)
@@ -477,6 +524,38 @@ impl App {
         }
         let verb = if restore { "Restore" } else { "Apply" };
         self.confirm_action = Some((format!("{verb} {}?", meta.name), meta.id, restore));
+    }
+
+    fn spawn_elevated_helper(&mut self, id: &'static str, restore: bool) {
+        let verb = if restore { "restore" } else { "patch" };
+        self.push_log(format!("[{id}] launching elevated helper via UAC..."));
+        if let Ok(exe) = std::env::current_exe() {
+            let args = format!("{verb} {id} --yes --elevated");
+            let bg_tx = self.bg_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                match elevation::run_elevated_and_wait(&exe, &args) {
+                    Ok(0) => {
+                        let _ = bg_tx.blocking_send(BgMsg::PatchDone(
+                            format!("Elevated {verb} succeeded for {id}"),
+                            vec![],
+                        ));
+                    }
+                    Ok(code) => {
+                        let _ = bg_tx.blocking_send(BgMsg::PatchErr(format!(
+                            "Elevated {verb} exited with code {code}"
+                        )));
+                    }
+                    Err(elevation::ERROR_CANCELLED) => {
+                        let _ = bg_tx.blocking_send(BgMsg::PatchErr(
+                            "Administrator prompt cancelled.".into(),
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = bg_tx.blocking_send(BgMsg::PatchErr(format!("UAC error {e}")));
+                    }
+                }
+            });
+        }
     }
 
     fn spawn_patch_action(&mut self, restore: bool) {
@@ -529,35 +608,7 @@ impl App {
             return;
         }
         if meta.needs_admin && !elevation::is_elevated() {
-            self.push_log(format!("[{id}] launching elevated helper via UAC..."));
-            if let Ok(exe) = std::env::current_exe() {
-                let verb = if restore { "restore" } else { "patch" };
-                let args = format!("{verb} {id} --yes --elevated");
-                let bg_tx = self.bg_tx.clone();
-                tokio::task::spawn_blocking(move || {
-                    match elevation::run_elevated_and_wait(&exe, &args) {
-                        Ok(0) => {
-                            let _ = bg_tx.blocking_send(BgMsg::PatchDone(
-                                format!("Elevated {verb} succeeded for {id}"),
-                                vec![],
-                            ));
-                        }
-                        Ok(code) => {
-                            let _ = bg_tx.blocking_send(BgMsg::PatchErr(format!(
-                                "Elevated {verb} exited with code {code}"
-                            )));
-                        }
-                        Err(elevation::ERROR_CANCELLED) => {
-                            let _ = bg_tx.blocking_send(BgMsg::PatchErr(
-                                "Administrator prompt cancelled.".into(),
-                            ));
-                        }
-                        Err(e) => {
-                            let _ = bg_tx.blocking_send(BgMsg::PatchErr(format!("UAC error {e}")));
-                        }
-                    }
-                });
-            }
+            self.spawn_elevated_helper(id, restore);
             return;
         }
 
@@ -595,6 +646,13 @@ impl App {
         });
     }
 
+    fn spawn_patch_action_direct(&mut self, id: &'static str, restore: bool) {
+        if let Some(idx) = self.rows.iter().position(|r| r.patcher.meta().id == id) {
+            self.selected_patcher = idx;
+        }
+        self.spawn_patch_action(restore);
+    }
+
     fn toggle_scan(&mut self) {
         if self.scan_running {
             if let Some(ref c) = self.scan_cancel {
@@ -608,7 +666,10 @@ impl App {
         let cancel = CancellationToken::new();
         self.scan_cancel = Some(cancel.clone());
         self.scan_running = true;
+        self.scan_started = Some(Instant::now());
         self.scan_results.clear();
+        self.scan_selected = 0;
+        self.scan_dirty = false;
         self.scan_pps_hist.clear();
         self.scan_progress = ScanProgress {
             total: count,
@@ -626,6 +687,7 @@ impl App {
         };
         let client = self.client.clone();
         let bg_tx = self.bg_tx.clone();
+        let bg_err = self.bg_tx.clone();
         let (stx, mut srx) = mpsc::channel(256);
         tokio::spawn(async move {
             let fwd = tokio::spawn(async move {
@@ -633,8 +695,11 @@ impl App {
                     let _ = bg_tx.send(BgMsg::Scan(ev)).await;
                 }
             });
-            let _ = scanner::run_scan(cfg, client, cancel, stx).await;
+            let res = scanner::run_scan(cfg, client, cancel, stx).await;
             let _ = fwd.await;
+            if let Err(e) = res {
+                let _ = bg_err.send(BgMsg::ScanErr(format!("{e:#}"))).await;
+            }
         });
         if self.scan_edition == Edition::Bedrock {
             self.push_log(
@@ -649,6 +714,10 @@ impl App {
     }
 
     fn sort_scan_results(&mut self) {
+        let selected_key = self
+            .scan_results
+            .get(self.scan_selected)
+            .map(|s| (s.ip.clone(), s.port));
         match self.scan_sort {
             ScanSort::Recent => self
                 .scan_results
@@ -657,27 +726,55 @@ impl App {
                 .scan_results
                 .sort_by_key(|a| std::cmp::Reverse(a.players_online)),
             ScanSort::Ping => self.scan_results.sort_by_key(|a| a.latency_ms),
-            ScanSort::Address => self.scan_results.sort_by(|a, b| a.ip.cmp(&b.ip)),
+            ScanSort::Address => self.scan_results.sort_by(|a, b| {
+                match (
+                    a.ip.parse::<std::net::Ipv4Addr>(),
+                    b.ip.parse::<std::net::Ipv4Addr>(),
+                ) {
+                    (Ok(ia), Ok(ib)) => ia.cmp(&ib).then_with(|| a.port.cmp(&b.port)),
+                    _ => a.ip.cmp(&b.ip).then_with(|| a.port.cmp(&b.port)),
+                }
+            }),
+        }
+        if let Some((ip, port)) = selected_key {
+            if let Some(new_idx) = self
+                .scan_results
+                .iter()
+                .position(|s| s.ip == ip && s.port == port)
+            {
+                self.scan_selected = new_idx;
+            } else if !self.scan_results.is_empty() {
+                self.scan_selected = self.scan_selected.min(self.scan_results.len() - 1);
+            } else {
+                self.scan_selected = 0;
+            }
         }
     }
 
     fn load_recent_from_db(&mut self) {
         let db_path = self.data_dir.join("minecraft_servers.db");
-        match scanner::db::ServerDb::open(&db_path)
-            .and_then(|db| db.query_recent(Some(self.scan_edition), "", 100))
-        {
-            Ok(rows) => {
-                let n = rows.len();
-                self.scan_results = rows;
-                self.sort_scan_results();
-                self.push_log(format!("[scanner] loaded {n} recent hit(s) from DB"));
-                self.push_toast(format!("Loaded {n} saved server(s)"), ToastKind::Ok);
+        let edition = self.scan_edition;
+        let bg_tx = self.bg_tx.clone();
+        tokio::spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                scanner::db::ServerDb::open(&db_path)
+                    .and_then(|db| db.query_recent(Some(edition), "", 200))
+            })
+            .await;
+            match res {
+                Ok(Ok(rows)) => {
+                    let _ = bg_tx.send(BgMsg::DbLoaded(rows)).await;
+                }
+                Ok(Err(e)) => {
+                    let _ = bg_tx.send(BgMsg::DbErr(format!("{e:#}"))).await;
+                }
+                Err(e) => {
+                    let _ = bg_tx
+                        .send(BgMsg::DbErr(format!("DB task panic: {e}")))
+                        .await;
+                }
             }
-            Err(e) => {
-                self.push_log(format!("ERR: failed reading scanner DB: {e}"));
-                self.push_toast("Failed reading scanner DB", ToastKind::Err);
-            }
-        }
+        });
     }
 
     fn drain_messages(&mut self) {
@@ -723,11 +820,15 @@ impl App {
                     self.scan_progress = p;
                 }
                 BgMsg::Scan(ScanEvent::Found(srv)) => {
-                    self.scan_results.insert(0, *srv);
+                    self.scan_results.push(*srv);
                     if self.scan_results.len() > 200 {
-                        self.scan_results.pop();
+                        self.scan_dirty = true;
+                        self.sort_scan_results();
+                        self.scan_results.truncate(200);
+                        self.scan_dirty = false;
+                    } else {
+                        self.scan_dirty = true;
                     }
-                    self.sort_scan_results();
                 }
                 BgMsg::Scan(ScanEvent::Done(p)) => {
                     self.scan_pps_hist.push_back(p.pps.max(0.0).round() as u64);
@@ -736,6 +837,7 @@ impl App {
                     }
                     self.scan_progress = p;
                     self.scan_running = false;
+                    self.scan_started = None;
                     self.scan_cancel = None;
                     let summary = format!(
                         "Scan done: {} found ({:.1} pps)",
@@ -750,7 +852,31 @@ impl App {
                     ));
                     self.push_toast(summary, ToastKind::Ok);
                 }
+                BgMsg::ScanErr(err) => {
+                    self.scan_running = false;
+                    self.scan_started = None;
+                    self.scan_cancel = None;
+                    self.push_log(format!("ERR: scanner failed: {err}"));
+                    self.push_toast(format!("Scan failed: {err}"), ToastKind::Err);
+                }
+                BgMsg::DbLoaded(rows) => {
+                    let n = rows.len();
+                    self.scan_results = rows;
+                    self.scan_selected = 0;
+                    self.scan_dirty = false;
+                    self.sort_scan_results();
+                    self.push_log(format!("[scanner] loaded {n} recent hit(s) from DB"));
+                    self.push_toast(format!("Loaded {n} saved server(s)"), ToastKind::Ok);
+                }
+                BgMsg::DbErr(e) => {
+                    self.push_log(format!("ERR: failed reading scanner DB: {e}"));
+                    self.push_toast("Failed reading scanner DB", ToastKind::Err);
+                }
             }
+        }
+        if self.scan_dirty {
+            self.sort_scan_results();
+            self.scan_dirty = false;
         }
     }
 
@@ -772,6 +898,7 @@ impl App {
             3 => {
                 self.settings.no_color = !self.settings.no_color;
                 self.theme = Theme::new(self.settings.no_color);
+                self.pending_bg_sync = Some(!self.settings.no_color);
             }
             4 => {
                 self.settings.ascii_borders = !self.settings.ascii_borders;
@@ -780,6 +907,54 @@ impl App {
             _ => {}
         }
         let _ = config::save_settings(&self.data_dir, &self.settings);
+    }
+
+    fn switch_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.trigger_transition(220);
+        if let Some(ref r) = self.rpc {
+            match tab {
+                Tab::Patchers => r.set_state("browsing patchers"),
+                Tab::Scanner => r.set_state("scanning minecraft servers"),
+                Tab::Settings => {}
+            }
+        }
+    }
+
+    fn handle_mouse(&mut self, kind: MouseEventKind, col: u16, row: u16) {
+        match kind {
+            MouseEventKind::Down(_) => {
+                if self.intro_until.is_some() {
+                    self.intro_until = None;
+                    return;
+                }
+                if self.palette_open || self.export_open || self.confirm_action.is_some() {
+                    return;
+                }
+                for (i, rect) in self.header_tab_rects.iter().enumerate() {
+                    if rect_contains(*rect, col, row) {
+                        let tab = [Tab::Patchers, Tab::Scanner, Tab::Settings][i];
+                        self.switch_tab(tab);
+                        return;
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                if self.log_mode == LogMode::Expanded {
+                    self.log_scroll = self.log_scroll.saturating_add(3);
+                } else {
+                    self.handle_key(KeyCode::Up, KeyModifiers::empty());
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if self.log_mode == LogMode::Expanded {
+                    self.log_scroll = self.log_scroll.saturating_sub(3);
+                } else {
+                    self.handle_key(KeyCode::Down, KeyModifiers::empty());
+                }
+            }
+            _ => {}
+        }
     }
 
     fn handle_key(&mut self, code: KeyCode, mods: KeyModifiers) {
@@ -909,32 +1084,18 @@ impl App {
             return;
         }
         match code {
+            KeyCode::Char('c') if mods.contains(KeyModifiers::CONTROL) => self.should_quit = true,
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
-            KeyCode::Char('1') => {
-                self.tab = Tab::Patchers;
-                self.trigger_transition(220);
-                if let Some(ref r) = self.rpc {
-                    r.set_state("browsing patchers");
-                }
-            }
-            KeyCode::Char('2') => {
-                self.tab = Tab::Scanner;
-                self.trigger_transition(220);
-                if let Some(ref r) = self.rpc {
-                    r.set_state("scanning minecraft servers");
-                }
-            }
-            KeyCode::Char('3') => {
-                self.tab = Tab::Settings;
-                self.trigger_transition(220);
-            }
+            KeyCode::Char('1') => self.switch_tab(Tab::Patchers),
+            KeyCode::Char('2') => self.switch_tab(Tab::Scanner),
+            KeyCode::Char('3') => self.switch_tab(Tab::Settings),
             KeyCode::Tab => {
-                self.tab = match self.tab {
+                let next = match self.tab {
                     Tab::Patchers => Tab::Scanner,
                     Tab::Scanner => Tab::Settings,
                     Tab::Settings => Tab::Patchers,
                 };
-                self.trigger_transition(220);
+                self.switch_tab(next);
             }
             KeyCode::Char('l') | KeyCode::Char('L') => {
                 self.log_mode = self.log_mode.next();
@@ -954,10 +1115,12 @@ impl App {
                 Tab::Patchers => {
                     self.selected_patcher = self.selected_patcher.saturating_sub(1);
                 }
+                Tab::Scanner => {
+                    self.scan_selected = self.scan_selected.saturating_sub(1);
+                }
                 Tab::Settings => {
                     self.selected_setting = self.selected_setting.saturating_sub(1);
                 }
-                Tab::Scanner => {}
             },
             KeyCode::Down | KeyCode::Char('j') => match self.tab {
                 Tab::Patchers => {
@@ -965,12 +1128,16 @@ impl App {
                         self.selected_patcher += 1;
                     }
                 }
+                Tab::Scanner => {
+                    if self.scan_selected + 1 < self.scan_results.len() {
+                        self.scan_selected += 1;
+                    }
+                }
                 Tab::Settings => {
                     if self.selected_setting + 1 < 5 {
                         self.selected_setting += 1;
                     }
                 }
-                Tab::Scanner => {}
             },
             KeyCode::Char('a') | KeyCode::Enter => match self.tab {
                 Tab::Patchers => self.request_patch_action(false),
@@ -998,6 +1165,19 @@ impl App {
                 self.scan_sort = self.scan_sort.next();
                 self.sort_scan_results();
             }
+            KeyCode::Char('y') if self.tab == Tab::Scanner => {
+                if let Some(srv) = self.scan_results.get(self.scan_selected) {
+                    let addr = format!("{}:{}", srv.ip, srv.port);
+                    match write_osc52_clipboard(&addr) {
+                        Ok(()) => {
+                            self.push_toast(format!("Copied {addr}"), ToastKind::Ok);
+                        }
+                        Err(e) => {
+                            self.push_toast(format!("Copy failed: {e}"), ToastKind::Err);
+                        }
+                    }
+                }
+            }
             KeyCode::Char('d') if self.tab == Tab::Scanner && !self.scan_running => {
                 self.load_recent_from_db();
             }
@@ -1011,72 +1191,6 @@ impl App {
             }
             _ => {}
         }
-    }
-
-    fn spawn_patch_action_direct(&mut self, id: &'static str, restore: bool) {
-        if let Some(idx) = self.rows.iter().position(|r| r.patcher.meta().id == id) {
-            self.selected_patcher = idx;
-        }
-        if restore {
-            self.spawn_patch_action(true);
-            return;
-        }
-        if !elevation::is_elevated() {
-            self.push_log(format!("[{id}] launching elevated helper via UAC..."));
-            if let Ok(exe) = std::env::current_exe() {
-                let args = format!("patch {id} --yes --elevated");
-                let bg_tx = self.bg_tx.clone();
-                tokio::task::spawn_blocking(move || {
-                    match elevation::run_elevated_and_wait(&exe, &args) {
-                        Ok(0) => {
-                            let _ = bg_tx.blocking_send(BgMsg::PatchDone(
-                                format!("Elevated patch succeeded for {id}"),
-                                vec![],
-                            ));
-                        }
-                        Ok(code) => {
-                            let _ = bg_tx.blocking_send(BgMsg::PatchErr(format!(
-                                "Elevated patch exited with code {code}"
-                            )));
-                        }
-                        Err(elevation::ERROR_CANCELLED) => {
-                            let _ = bg_tx.blocking_send(BgMsg::PatchErr(
-                                "Administrator prompt cancelled.".into(),
-                            ));
-                        }
-                        Err(e) => {
-                            let _ = bg_tx.blocking_send(BgMsg::PatchErr(format!("UAC error {e}")));
-                        }
-                    }
-                });
-            }
-            return;
-        }
-        self.push_log(format!("[{id}] applying selected policies..."));
-        let client = self.client.clone();
-        let data_dir = self.data_dir.clone();
-        let settings = self.settings.clone();
-        let log_tx = self.log_tx.clone();
-        let bg_tx = self.bg_tx.clone();
-        tokio::spawn(async move {
-            let Some(p) = patchers::find_patcher(id) else {
-                return;
-            };
-            let ctx = PatchContext {
-                client,
-                data_dir,
-                settings,
-                log_tx,
-            };
-            match p.apply(&ctx, false).await {
-                Ok(r) => {
-                    let _ = bg_tx.send(BgMsg::PatchDone(r.summary, r.warnings)).await;
-                }
-                Err(e) => {
-                    let _ = bg_tx.send(BgMsg::PatchErr(format!("{e:#}"))).await;
-                }
-            }
-        });
     }
 
     fn export_scan_results(&mut self, ext: &str) {
@@ -1104,7 +1218,7 @@ impl App {
         }
     }
 
-    fn draw(&mut self, frame: &mut Frame) {
+    fn draw(&mut self, frame: &mut Frame, dt_ms: u32) {
         let area = frame.area();
         // Paint layered dark studio canvas behind every widget.
         frame.render_widget(
@@ -1113,32 +1227,7 @@ impl App {
         );
 
         if self.intro_until.is_some() {
-            let block = self.theme.modal_block("dank-tool", self.ascii_borders);
-            let inner = block.inner(area);
-            frame.render_widget(block, area);
-            let lines: Vec<Line> = ASCII_LOGO
-                .lines()
-                .map(|l| Line::from(Span::styled(l, self.theme.accent_bold())))
-                .chain(std::iter::once(Line::from(Span::styled(
-                    format!("v{}  ·  SirDank", env!("CARGO_PKG_VERSION")),
-                    self.theme.title_style(),
-                ))))
-                .chain(std::iter::once(Line::from(Span::styled(
-                    "Press any key to skip",
-                    self.theme.dim_style(),
-                ))))
-                .collect();
-            let top = inner.height.saturating_sub(lines.len() as u16) / 2;
-            let logo_area = Rect::new(inner.x, inner.y + top, inner.width, inner.height - top);
-            frame.render_widget(
-                Paragraph::new(lines).alignment(Alignment::Center),
-                logo_area,
-            );
-            frame.render_effect(
-                &mut self.intro_effect,
-                area,
-                tachyonfx::Duration::from_millis(33),
-            );
+            self.draw_intro(frame, area, dt_ms);
             return;
         }
 
@@ -1152,15 +1241,7 @@ impl App {
                     Constraint::Length(1),
                 ])
                 .split(area),
-            LogMode::Expanded => Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(1),
-                    Constraint::Min(8),
-                    Constraint::Length(1),
-                ])
-                .split(area),
-            LogMode::Hidden => Layout::default()
+            LogMode::Expanded | LogMode::Hidden => Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Length(1),
@@ -1211,770 +1292,11 @@ impl App {
 
         if let Some((ref mut eff, until)) = self.transition_fx {
             if Instant::now() < until {
-                frame.render_effect(eff, root[1], tachyonfx::Duration::from_millis(33));
+                frame.render_effect(eff, root[1], tachyonfx::Duration::from_millis(dt_ms));
             } else {
                 self.transition_fx = None;
             }
         }
-    }
-
-    fn draw_header(&self, frame: &mut Frame, area: Rect) {
-        let priv_label = if elevation::is_elevated() {
-            ("ADMIN", self.theme.warn)
-        } else {
-            ("USER", self.theme.fg_dim)
-        };
-        let mut spans = vec![
-            Span::styled(" ◆ ", self.theme.accent_bold()),
-            Span::styled("dank-tool", self.theme.title_style()),
-            Span::styled(
-                format!(" v{}  ", env!("CARGO_PKG_VERSION")),
-                self.theme.dim_style(),
-            ),
-        ];
-        for (i, (tab, label)) in [
-            (Tab::Patchers, t!("menu.patchers").to_string()),
-            (Tab::Scanner, t!("menu.scanner").to_string()),
-            (Tab::Settings, t!("menu.settings").to_string()),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let active = self.tab == tab;
-            let st = if active {
-                if self.theme.no_color {
-                    Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-                } else {
-                    Style::default()
-                        .fg(self.theme.fg)
-                        .bg(self.theme.bg_sel)
-                        .add_modifier(Modifier::BOLD)
-                }
-            } else {
-                self.theme.dim_style()
-            };
-            spans.push(Span::styled(format!(" {} {label} ", i + 1), st));
-            spans.push(Span::raw(" "));
-        }
-        let bar = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(20), Constraint::Length(22)])
-            .split(area);
-        let bg = Style::default().bg(self.theme.bg_surface);
-        frame.render_widget(Paragraph::new(Line::from(spans)).style(bg), bar[0]);
-        let right = Line::from(vec![
-            self.theme.badge(priv_label.0, priv_label.1),
-            Span::styled("  Ctrl+P ", self.theme.dim_style()),
-        ]);
-        frame.render_widget(
-            Paragraph::new(right).alignment(Alignment::Right).style(bg),
-            bar[1],
-        );
-    }
-
-    fn draw_footer(&self, frame: &mut Frame, area: Rect) {
-        let mut spans = Vec::new();
-        let pairs: Vec<(&str, &str)> = match self.log_mode {
-            LogMode::Expanded => vec![
-                ("l", "Compact Log"),
-                ("PgUp/Dn", "Scroll"),
-                ("Ctrl+P", "Palette"),
-                ("q", "Quit"),
-            ],
-            _ => match self.tab {
-                Tab::Patchers if self.slimbrave_open => vec![
-                    ("↑/↓", "Move"),
-                    ("Space", "Toggle"),
-                    ("b", "Balanced"),
-                    ("m", "Max"),
-                    ("p", "Apply"),
-                    ("r", "Reset"),
-                    ("Esc", "Back"),
-                ],
-                Tab::Patchers => vec![
-                    ("a", "Apply"),
-                    ("x", "Restore"),
-                    ("r", "Refresh"),
-                    ("l", self.log_mode.label()),
-                    ("Ctrl+P", "Palette"),
-                    ("q", "Quit"),
-                ],
-                Tab::Scanner => vec![
-                    ("s", "Scan"),
-                    ("t", "Ed."),
-                    ("c", "Count"),
-                    ("g", "Loc"),
-                    ("o", "Sort"),
-                    ("e", "Export"),
-                    ("d", "DB"),
-                    ("l", self.log_mode.label()),
-                    ("q", "Quit"),
-                ],
-                Tab::Settings => vec![
-                    ("↑/↓", "Select"),
-                    ("Enter", "Cycle"),
-                    ("l", self.log_mode.label()),
-                    ("Ctrl+P", "Palette"),
-                    ("q", "Quit"),
-                ],
-            },
-        };
-        for (k, v) in pairs {
-            spans.extend(self.theme.keycap(k, v));
-        }
-        frame.render_widget(
-            Paragraph::new(Line::from(spans)).style(Style::default().bg(self.theme.bg_canvas)),
-            area,
-        );
-    }
-
-    fn draw_log_drawer(&self, frame: &mut Frame, area: Rect, expanded: bool) {
-        let title = if expanded {
-            "Live Log · Expanded [l] Cycle  [PgUp/PgDn] Scroll"
-        } else {
-            "Live Log [l]"
-        };
-        let block = self
-            .theme
-            .surface_block(title, expanded, self.ascii_borders);
-        let max_lines = block.inner(area).height as usize;
-        let end = self.logs.len().saturating_sub(self.log_scroll);
-        let start = end.saturating_sub(max_lines);
-        let lines: Vec<Line> = self.logs[start..end]
-            .iter()
-            .map(|l| {
-                let st = if l.starts_with("ERR") {
-                    self.theme.err_style()
-                } else if l.starts_with("WARN") {
-                    self.theme.warn_style()
-                } else if l.starts_with("OK") {
-                    self.theme.ok_style()
-                } else {
-                    self.theme.dim_style()
-                };
-                Line::from(Span::styled(l.as_str(), st))
-            })
-            .collect();
-        frame.render_widget(Paragraph::new(lines).block(block), area);
-    }
-
-    fn draw_patchers(&self, frame: &mut Frame, area: Rect) {
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
-            .split(area);
-
-        // Grouped sidebar with spaced, centered category headers and right-aligned status badges.
-        let mut items: Vec<ListItem> = Vec::new();
-        let mut last_cat: Option<Category> = None;
-        let mut selected_visual_idx = 0usize;
-        let inner_w = cols[0].width.saturating_sub(2) as usize;
-        let rule_ch = if self.ascii_borders { '-' } else { '─' };
-        for (idx, r) in self.rows.iter().enumerate() {
-            let cat = r.patcher.meta().category;
-            if last_cat != Some(cat) {
-                if last_cat.is_some() {
-                    items.push(ListItem::new(Line::from("")));
-                }
-                let title = format!(" {} ", cat.label().to_ascii_uppercase());
-                let pad = inner_w.saturating_sub(title.chars().count());
-                let left = pad / 2;
-                let right = pad - left;
-                let rule_l: String = std::iter::repeat_n(rule_ch, left.saturating_sub(1)).collect();
-                let rule_r: String =
-                    std::iter::repeat_n(rule_ch, right.saturating_sub(1)).collect();
-                let hdr = format!(" {rule_l}{title}{rule_r} ");
-                items.push(ListItem::new(Line::from(Span::styled(
-                    hdr,
-                    self.theme.dim_style().add_modifier(Modifier::BOLD),
-                ))));
-                last_cat = Some(cat);
-            }
-            if idx == self.selected_patcher {
-                selected_visual_idx = items.len();
-            }
-            let (badge_txt, badge_col) = match r.status {
-                PatchStatus::Patched { .. } => ("PATCHED", self.theme.ok),
-                PatchStatus::Installed { .. } => ("READY", self.theme.warn),
-                PatchStatus::NotInstalled => ("N/A", self.theme.fg_dim),
-                PatchStatus::Error(_) => ("ERR", self.theme.err),
-            };
-            let sel = idx == self.selected_patcher;
-            let arrow = if sel { "▸ " } else { "  " };
-            let name_w = cols[0].width.saturating_sub(14) as usize;
-            let name = r.patcher.meta().name;
-            let disp: String = if name.chars().count() > name_w && name_w > 3 {
-                format!("{}…", name.chars().take(name_w - 1).collect::<String>())
-            } else {
-                format!("{name:<name_w$}")
-            };
-            let line = Line::from(vec![
-                Span::styled(
-                    arrow,
-                    if sel {
-                        self.theme.accent_bold()
-                    } else {
-                        self.theme.dim_style()
-                    },
-                ),
-                Span::styled(
-                    disp,
-                    if sel {
-                        self.theme.title_style()
-                    } else {
-                        Style::default().fg(self.theme.fg)
-                    },
-                ),
-                self.theme.badge(badge_txt, badge_col),
-            ]);
-            items.push(ListItem::new(line));
-        }
-
-        let list = List::new(items)
-            .block(
-                self.theme
-                    .surface_block("Patchers", true, self.ascii_borders),
-            )
-            .highlight_style(self.theme.selected_style());
-        let mut lstate = ListState::default();
-        lstate.select(Some(selected_visual_idx));
-        frame.render_stateful_widget(list, cols[0], &mut lstate);
-
-        let row = &self.rows[self.selected_patcher];
-        let m = row.patcher.meta();
-        let elev = if m.needs_admin {
-            "Requires Admin (per-action UAC)"
-        } else if m.forbids_admin {
-            "Must NOT run elevated"
-        } else {
-            "Unelevated"
-        };
-        let path_str = match &row.status {
-            PatchStatus::Installed { path: Some(p), .. }
-            | PatchStatus::Patched { path: Some(p), .. } => p.display().to_string(),
-            _ => "—".into(),
-        };
-        let (st_txt, st_col) = match row.status {
-            PatchStatus::Patched { .. } => ("PATCHED", self.theme.ok),
-            PatchStatus::Installed { .. } => ("READY", self.theme.warn),
-            PatchStatus::NotInstalled => ("NOT INSTALLED", self.theme.fg_dim),
-            PatchStatus::Error(_) => ("ERROR", self.theme.err),
-        };
-        let mut action_spans = Vec::new();
-        if m.id == "slimbrave" {
-            action_spans.extend(self.theme.keycap("a", "Configure TUI"));
-        } else {
-            action_spans.extend(self.theme.keycap("a", "Apply"));
-        }
-        if m.supports_restore {
-            action_spans.extend(self.theme.keycap("x", "Restore"));
-        }
-        action_spans.extend(self.theme.keycap("r", "Refresh"));
-
-        let lines = vec![
-            Line::from(vec![
-                Span::styled(m.name, self.theme.title_style()),
-                Span::raw("  "),
-                self.theme.badge(m.category.label(), self.theme.accent),
-            ]),
-            Line::from(""),
-            Line::from(Span::styled(m.description, self.theme.dim_style())),
-            Line::from(""),
-            Line::from(vec![
-                Span::styled("Status     ", self.theme.dim_style()),
-                self.theme.badge(st_txt, st_col),
-            ]),
-            Line::from(vec![
-                Span::styled("Path       ", self.theme.dim_style()),
-                Span::styled(path_str, Style::default().fg(self.theme.fg)),
-            ]),
-            Line::from(vec![
-                Span::styled("Elevation  ", self.theme.dim_style()),
-                Span::styled(elev, Style::default().fg(self.theme.fg)),
-            ]),
-            Line::from(vec![
-                Span::styled("Upstream   ", self.theme.dim_style()),
-                Span::styled(
-                    m.upstream_repo.unwrap_or("bundled"),
-                    Style::default().fg(self.theme.fg),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("Updated    ", self.theme.dim_style()),
-                Span::styled(
-                    row.upstream_date.as_deref().unwrap_or("—"),
-                    Style::default().fg(self.theme.fg),
-                ),
-            ]),
-            Line::from(""),
-            Line::from(action_spans),
-        ];
-        frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: true })
-                .block(
-                    self.theme
-                        .surface_block("Details", false, self.ascii_borders),
-                ),
-            cols[1],
-        );
-    }
-
-    fn draw_scanner(&self, frame: &mut Frame, area: Rect) {
-        let layout = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),
-                Constraint::Length(4),
-                Constraint::Min(5),
-            ])
-            .split(area);
-
-        let ratio = if self.scan_progress.total == 0 {
-            0.0
-        } else {
-            (self.scan_progress.scanned as f64 / self.scan_progress.total as f64).clamp(0.0, 1.0)
-        };
-        let pct = (ratio * 100.0).round() as u16;
-        let spin = if self.scan_running {
-            ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"][self.spin_tick % 8]
-        } else {
-            "·"
-        };
-        let title = format!(
-            "{spin} MC Scanner · {:?} · {} · {} IPs · Loc:{}",
-            self.scan_edition,
-            if self.scan_targeted {
-                "Targeted"
-            } else {
-                "Random"
-            },
-            SCAN_COUNTS[self.scan_count_idx],
-            if self.scan_geoip { "ON" } else { "OFF" },
-        );
-        let label = format!(
-            "{pct}%  ·  {}/{}  ·  {} found  ·  {:.0} pps",
-            self.scan_progress.scanned,
-            self.scan_progress.total,
-            self.scan_progress.found,
-            self.scan_progress.pps
-        );
-        let gauge_style = if self.theme.no_color {
-            Style::default().add_modifier(Modifier::REVERSED)
-        } else {
-            Style::default()
-                .fg(self.theme.accent_dim)
-                .bg(self.theme.bg_elevated)
-        };
-        let gauge = Gauge::default()
-            .block(
-                self.theme
-                    .surface_block(&title, self.scan_running, self.ascii_borders),
-            )
-            .gauge_style(gauge_style)
-            .use_unicode(true)
-            .ratio(ratio)
-            .label(Span::styled(label, self.theme.title_style()));
-        frame.render_widget(gauge, layout[0]);
-
-        let spark_data: Vec<u64> = self.scan_pps_hist.iter().rev().copied().collect();
-        let spark_title = format!(
-            "Throughput (PPS) · peak {} pps",
-            spark_data.iter().max().copied().unwrap_or(0)
-        );
-        let spark = Sparkline::default()
-            .block(
-                self.theme
-                    .surface_block(&spark_title, false, self.ascii_borders),
-            )
-            .direction(ratatui::widgets::RenderDirection::RightToLeft)
-            .data(&spark_data)
-            .style(if self.theme.no_color {
-                Style::default()
-            } else {
-                Style::default().fg(self.theme.accent)
-            });
-        frame.render_widget(spark, layout[1]);
-
-        let sort_tag = |s: ScanSort, name: &str| {
-            if self.scan_sort == s {
-                format!("{name} ▼")
-            } else {
-                name.to_string()
-            }
-        };
-        let rows: Vec<Row> = self
-            .scan_results
-            .iter()
-            .take(50)
-            .map(|s| {
-                let loc = match (s.city.as_deref(), s.country.as_deref(), s.org.as_deref()) {
-                    (Some(c), _, Some(o)) if !c.is_empty() && !o.is_empty() => format!("{c} · {o}"),
-                    (Some(c), _, _) if !c.is_empty() => c.to_string(),
-                    (_, Some(cc), Some(o)) if !o.is_empty() => format!("{cc} · {o}"),
-                    (_, Some(cc), _) => cc.to_string(),
-                    (_, _, Some(o)) if !o.is_empty() => o.to_string(),
-                    _ => "—".into(),
-                };
-                Row::new(vec![
-                    Cell::from(format!("{}:{}", s.ip, s.port)),
-                    Cell::from(s.edition.as_str()),
-                    Cell::from(format!("{}/{}", s.players_online, s.players_max)),
-                    Cell::from(format!("{}ms", s.latency_ms)),
-                    Cell::from(loc),
-                    Cell::from(s.version.as_str()),
-                    Cell::from(s.motd.as_str()),
-                ])
-            })
-            .collect();
-        let table_title = format!("Discovered Servers · Sort: {} [o]", self.scan_sort.label());
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Length(22),
-                Constraint::Length(8),
-                Constraint::Length(10),
-                Constraint::Length(8),
-                Constraint::Length(24),
-                Constraint::Length(14),
-                Constraint::Min(16),
-            ],
-        )
-        .header(
-            Row::new([
-                sort_tag(ScanSort::Address, "Address"),
-                "Ed.".into(),
-                sort_tag(ScanSort::Players, "Players"),
-                sort_tag(ScanSort::Ping, "Ping"),
-                "Location".into(),
-                "Version".into(),
-                "MOTD".into(),
-            ])
-            .style(self.theme.accent_bold()),
-        )
-        .block(
-            self.theme
-                .surface_block(&table_title, false, self.ascii_borders),
-        );
-        frame.render_widget(table, layout[2]);
-    }
-
-    fn draw_slimbrave(&self, frame: &mut Frame, area: Rect) {
-        use patchers::slimbrave::{CATALOG, PolicyGroup};
-        let groups = [
-            PolicyGroup::Telemetry,
-            PolicyGroup::Privacy,
-            PolicyGroup::BraveFeatures,
-            PolicyGroup::Performance,
-        ];
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(area);
-        let left_rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(6),
-                Constraint::Min(6),
-                Constraint::Length(4),
-            ])
-            .split(cols[0]);
-        let right_rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
-            .split(cols[1]);
-
-        let render_group = |frame: &mut Frame, grp: PolicyGroup, rect: Rect| {
-            let mut lines = Vec::new();
-            for (idx, opt) in CATALOG.iter().enumerate() {
-                if opt.group != grp {
-                    continue;
-                }
-                let on = self.slimbrave_state.enabled[idx];
-                let sel = self.slimbrave_state.cursor == idx;
-                let mark = if on { "[x]" } else { "[ ]" };
-                let style = if sel {
-                    self.theme.selected_style()
-                } else if on {
-                    self.theme.ok_style()
-                } else {
-                    Style::default().fg(self.theme.fg)
-                };
-                lines.push(Line::from(Span::styled(
-                    format!(" {mark} {}", opt.label),
-                    style,
-                )));
-            }
-            frame.render_widget(
-                Paragraph::new(lines).block(self.theme.surface_block(
-                    grp.label(),
-                    false,
-                    self.ascii_borders,
-                )),
-                rect,
-            );
-        };
-
-        render_group(frame, groups[0], left_rows[0]);
-        render_group(frame, groups[1], left_rows[1]);
-        render_group(frame, groups[2], right_rows[0]);
-        render_group(frame, groups[3], right_rows[1]);
-
-        let inc_idx = CATALOG.len();
-        let doh_idx = CATALOG.len() + 1;
-        let mode_lines = vec![
-            Line::from(Span::styled(
-                format!(
-                    " Incognito Mode:  <{}>",
-                    self.slimbrave_state.incognito.label()
-                ),
-                if self.slimbrave_state.cursor == inc_idx {
-                    self.theme.selected_style()
-                } else {
-                    Style::default().fg(self.theme.fg)
-                },
-            )),
-            Line::from(Span::styled(
-                format!(" DNS over HTTPS:  <{}>", self.slimbrave_state.doh.label()),
-                if self.slimbrave_state.cursor == doh_idx {
-                    self.theme.selected_style()
-                } else {
-                    Style::default().fg(self.theme.fg)
-                },
-            )),
-        ];
-        frame.render_widget(
-            Paragraph::new(mode_lines).block(self.theme.surface_block(
-                "Mode Selectors",
-                true,
-                self.ascii_borders,
-            )),
-            left_rows[2],
-        );
-    }
-
-    fn draw_settings(&self, frame: &mut Frame, area: Rect) {
-        let entries = [
-            (
-                t!("settings.language").to_string(),
-                self.settings.language.clone(),
-            ),
-            (
-                t!("settings.discord_rpc").to_string(),
-                self.settings.discord_rpc.to_string(),
-            ),
-            (
-                t!("settings.reduced_motion").to_string(),
-                self.settings.reduced_motion.to_string(),
-            ),
-            (
-                t!("settings.no_color").to_string(),
-                self.settings.no_color.to_string(),
-            ),
-            (
-                "ASCII Borders".into(),
-                self.settings.ascii_borders.to_string(),
-            ),
-        ];
-        let items: Vec<ListItem> = entries
-            .iter()
-            .map(|(k, v)| {
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!(" {k:<32}"), Style::default().fg(self.theme.fg)),
-                    Span::styled(v.as_str(), self.theme.accent_bold()),
-                ]))
-            })
-            .collect();
-        let list = List::new(items)
-            .block(
-                self.theme
-                    .surface_block("Settings", true, self.ascii_borders),
-            )
-            .highlight_style(self.theme.selected_style());
-        let mut st = ListState::default();
-        st.select(Some(self.selected_setting));
-        frame.render_stateful_widget(list, area, &mut st);
-    }
-
-    fn draw_toasts(&self, frame: &mut Frame, area: Rect) {
-        let w = 44u16.min(area.width.saturating_sub(4));
-        let mut y = area.y + 1;
-        for toast in self.toasts.iter().rev() {
-            if y + 3 > area.y + area.height.saturating_sub(2) {
-                break;
-            }
-            let rect = Rect::new(area.x + area.width.saturating_sub(w + 1), y, w, 3);
-            let col = match toast.kind {
-                ToastKind::Info => self.theme.fg_dim,
-                ToastKind::Ok => self.theme.ok,
-                ToastKind::Warn => self.theme.warn,
-                ToastKind::Err => self.theme.err,
-            };
-            frame.render_widget(Clear, rect);
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_set(border_set(self.ascii_borders))
-                .border_style(Style::default().fg(if self.theme.no_color {
-                    Color::Reset
-                } else {
-                    col
-                }))
-                .style(
-                    Style::default()
-                        .bg(self.theme.bg_elevated)
-                        .fg(self.theme.fg),
-                );
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    format!(" {}", toast.text),
-                    Style::default().fg(self.theme.fg),
-                ))
-                .block(block),
-                rect,
-            );
-            y += 3;
-        }
-    }
-
-    fn draw_palette(&self, frame: &mut Frame, area: Rect) {
-        let w = 62u16.min(area.width.saturating_sub(4));
-        let h = 16u16.min(area.height.saturating_sub(4));
-        let rect = Rect::new(
-            area.x + area.width.saturating_sub(w) / 2,
-            area.y + area.height.saturating_sub(h) / 2,
-            w,
-            h,
-        );
-        frame.render_widget(Clear, rect);
-        let block = self
-            .theme
-            .modal_block("Command Palette", self.ascii_borders);
-        let inner = block.inner(rect);
-        frame.render_widget(block, rect);
-
-        let parts = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Min(3),
-            ])
-            .split(inner);
-
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(" > ", self.theme.accent_bold()),
-                Span::styled(
-                    if self.palette_query.is_empty() {
-                        "Type to filter commands..."
-                    } else {
-                        self.palette_query.as_str()
-                    },
-                    if self.palette_query.is_empty() {
-                        self.theme.dim_style()
-                    } else {
-                        self.theme.title_style()
-                    },
-                ),
-            ])),
-            parts[0],
-        );
-
-        let entries = self.palette_entries();
-        let items: Vec<ListItem> = entries
-            .iter()
-            .map(|e| {
-                ListItem::new(Line::from(vec![
-                    Span::styled(
-                        format!(" {:<44}", e.label),
-                        Style::default().fg(self.theme.fg),
-                    ),
-                    Span::styled(e.hint, self.theme.dim_style()),
-                ]))
-            })
-            .collect();
-        let mut st = ListState::default();
-        if !items.is_empty() {
-            st.select(Some(self.palette_cursor.min(items.len() - 1)));
-        }
-        frame.render_stateful_widget(
-            List::new(items).highlight_style(self.theme.selected_style()),
-            parts[2],
-            &mut st,
-        );
-    }
-
-    fn draw_export_modal(&self, frame: &mut Frame, area: Rect) {
-        let popup_w = 50u16.min(area.width.saturating_sub(4));
-        let popup_h = 7u16;
-        let rect = Rect::new(
-            area.x + area.width.saturating_sub(popup_w) / 2,
-            area.y + area.height.saturating_sub(popup_h) / 2,
-            popup_w,
-            popup_h,
-        );
-        frame.render_widget(Clear, rect);
-        let mut btns = Vec::new();
-        btns.extend(self.theme.keycap("1", "JSON"));
-        btns.extend(self.theme.keycap("2", "CSV"));
-        btns.extend(self.theme.keycap("3", "TXT"));
-        btns.extend(self.theme.keycap("Esc", "Cancel"));
-        let body = vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                format!("Export {} discovered server(s)", self.scan_results.len()),
-                self.theme.title_style(),
-            )),
-            Line::from(Span::styled(
-                "Saved to <data>/exports/",
-                self.theme.dim_style(),
-            )),
-            Line::from(""),
-            Line::from(btns),
-        ];
-        frame.render_widget(
-            Paragraph::new(body).alignment(Alignment::Center).block(
-                self.theme
-                    .modal_block("Export Scan Results", self.ascii_borders),
-            ),
-            rect,
-        );
-    }
-
-    fn draw_confirm_modal(&self, frame: &mut Frame, area: Rect) {
-        let Some((ref prompt, id, restore)) = self.confirm_action else {
-            return;
-        };
-        let popup_w = 54u16.min(area.width.saturating_sub(4));
-        let popup_h = 7u16;
-        let rect = Rect::new(
-            area.x + area.width.saturating_sub(popup_w) / 2,
-            area.y + area.height.saturating_sub(popup_h) / 2,
-            popup_w,
-            popup_h,
-        );
-        frame.render_widget(Clear, rect);
-        let sub = if !restore && matches!(id, "spotify" | "vencord" | "millennium") {
-            "Running target app will be closed and restarted."
-        } else {
-            "Proceed with this action?"
-        };
-        let mut btns = Vec::new();
-        btns.extend(self.theme.keycap("y / Enter", "Confirm"));
-        btns.extend(self.theme.keycap("n / Esc", "Cancel"));
-        let body = vec![
-            Line::from(""),
-            Line::from(Span::styled(prompt.as_str(), self.theme.title_style())),
-            Line::from(Span::styled(sub, self.theme.dim_style())),
-            Line::from(""),
-            Line::from(btns),
-        ];
-        frame.render_widget(
-            Paragraph::new(body)
-                .alignment(Alignment::Center)
-                .block(self.theme.modal_block("Confirm Action", self.ascii_borders)),
-            rect,
-        );
     }
 }
 
@@ -1997,9 +1319,17 @@ pub async fn run_tui(settings: Settings, data_dir: PathBuf, force_ascii: bool) -
     app.spawn_refresh();
 
     let mut last_heartbeat = Instant::now();
+    let mut last_frame = Instant::now();
     let res = loop {
         app.drain_messages();
         app.spin_tick = app.spin_tick.wrapping_add(1);
+        if let Some(use_dark_bg) = app.pending_bg_sync.take() {
+            if use_dark_bg {
+                let _ = console::set_viewport_bg(terminal.backend_mut(), "#080808");
+            } else {
+                let _ = console::reset_viewport_bg(terminal.backend_mut());
+            }
+        }
         if let Some(deadline) = app.intro_until
             && Instant::now() >= deadline
         {
@@ -2011,11 +1341,16 @@ pub async fn run_tui(settings: Settings, data_dir: PathBuf, force_ascii: bool) -
             last_heartbeat = Instant::now();
         }
 
+        let now = Instant::now();
+        let dt_ms = now.duration_since(last_frame).as_millis().clamp(1, 100) as u32;
+        last_frame = now;
+
         let _ = console::begin_sync(terminal.backend_mut());
-        if let Err(e) = terminal.draw(|f| app.draw(f)) {
+        let draw_err = terminal.draw(|f| app.draw(f, dt_ms)).err();
+        let _ = console::end_sync(terminal.backend_mut());
+        if let Some(e) = draw_err {
             break Err(e.into());
         }
-        let _ = console::end_sync(terminal.backend_mut());
 
         if let Some(mas_path) = app.pending_inline_mas.take() {
             // Suspend Ratatui cleanly so MAS_AIO.cmd runs inline in this exact console window.
@@ -2071,17 +1406,7 @@ pub async fn run_tui(settings: Settings, data_dir: PathBuf, force_ascii: bool) -
                     app.handle_key(k.code, k.modifiers)
                 }
                 Event::FocusGained => console_guard.reassert(),
-                Event::Mouse(m) => {
-                    if let MouseEventKind::ScrollUp = m.kind {
-                        app.handle_key(KeyCode::Up, KeyModifiers::empty());
-                    } else if let MouseEventKind::ScrollDown = m.kind {
-                        app.handle_key(KeyCode::Down, KeyModifiers::empty());
-                    } else if let MouseEventKind::Down(_) = m.kind
-                        && app.intro_until.is_some()
-                    {
-                        app.intro_until = None;
-                    }
-                }
+                Event::Mouse(m) => app.handle_mouse(m.kind, m.column, m.row),
                 _ => {}
             }
         }
@@ -2099,4 +1424,106 @@ pub async fn run_tui(settings: Settings, data_dir: PathBuf, force_ascii: bool) -
     let _ = terminal.show_cursor();
     drop(console_guard);
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_encodes_osc52_payloads() {
+        assert_eq!(encode_base64(b"1.2.3.4:25565"), "MS4yLjMuNDoyNTU2NQ==");
+        assert_eq!(encode_base64(b"a"), "YQ==");
+        assert_eq!(encode_base64(b"ab"), "YWI=");
+    }
+
+    #[test]
+    fn slimbrave_catalog_is_grouped_sequentially_for_cursor() {
+        use patchers::slimbrave::{CATALOG, PolicyGroup};
+        let order = [
+            PolicyGroup::Telemetry,
+            PolicyGroup::Privacy,
+            PolicyGroup::BraveFeatures,
+            PolicyGroup::Performance,
+        ];
+        let mut last_rank = 0usize;
+        for opt in CATALOG {
+            let rank = order.iter().position(|g| *g == opt.group).unwrap();
+            assert!(rank >= last_rank, "CATALOG group order jumped backwards");
+            last_rank = rank;
+        }
+    }
+
+    fn make_test_app() -> (App, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            reduced_motion: true,
+            discord_rpc: false,
+            ..Settings::default()
+        };
+        let app = App::new(settings, dir.path().to_path_buf(), false).unwrap();
+        (app, dir)
+    }
+
+    #[test]
+    fn address_sort_orders_ipv4_numerically_and_by_port() {
+        let (mut app, _dir) = make_test_app();
+        app.scan_sort = ScanSort::Address;
+        let mk = |ip: &str, port: u16| McServer {
+            ip: ip.into(),
+            port,
+            edition: Edition::Java,
+            version: "1.21".into(),
+            players_online: 0,
+            players_max: 20,
+            latency_ms: 10,
+            motd: String::new(),
+            gamemode: None,
+            map_name: None,
+            country: None,
+            city: None,
+            org: None,
+            domain: None,
+            discovered_at: 0,
+        };
+        app.scan_results = vec![
+            mk("10.0.0.1", 25565),
+            mk("2.0.0.1", 25566),
+            mk("2.0.0.1", 25565),
+        ];
+        app.scan_selected = 0; // 10.0.0.1:25565
+        app.sort_scan_results();
+        assert_eq!(app.scan_selected, 2);
+        let ordered: Vec<(String, u16)> = app
+            .scan_results
+            .iter()
+            .map(|s| (s.ip.clone(), s.port))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                ("2.0.0.1".into(), 25565),
+                ("2.0.0.1".into(), 25566),
+                ("10.0.0.1".into(), 25565),
+            ]
+        );
+    }
+
+    #[test]
+    fn ctrl_c_sets_should_quit_even_on_scanner_tab() {
+        let (mut app, _dir) = make_test_app();
+        app.tab = Tab::Scanner;
+        app.scan_count_idx = 1;
+        app.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.should_quit);
+        assert_eq!(app.scan_count_idx, 1);
+    }
+
+    #[test]
+    fn cjk_tab_width_uses_terminal_columns_not_char_count() {
+        let cjk = " 1 补丁 ";
+        let span = ratatui::text::Span::raw(cjk);
+        assert_eq!(span.width(), 8);
+        assert!(span.width() > cjk.chars().count());
+    }
 }

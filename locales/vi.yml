@@ -1,0 +1,29 @@
+app.name: "dank-tool"
+app.already_running: "dank-tool đang chạy."
+app.elevated_ok: "Tác vụ quản trị đã hoàn tất thành công."
+app.elevated_cancelled: "Yêu cầu quyền quản trị viên đã bị hủy."
+
+menu.patchers: "Patcher"
+menu.scanner: "Quét MC"
+menu.settings: "Cài đặt"
+
+status.patched: "Đã vá"
+status.outdated: "Có bản cập nhật"
+status.installed: "Đã cài đặt"
+status.not_installed: "Chưa cài đặt"
+status.error: "Lỗi"
+
+action.apply: "Áp dụng"
+action.restore: "Khôi phục"
+action.refresh: "Làm mới"
+action.update: "Kiểm tra cập nhật"
+action.quit: "Thoát"
+
+settings.language: "Ngôn ngữ"
+settings.discord_rpc: "Discord Rich Presence"
+settings.reduced_motion: "Giảm chuyển động"
+settings.no_color: "Tắt màu"
+
+update.available: "Đã có bản cập nhật %{version}."
+update.up_to_date: "Bạn đang dùng phiên bản mới nhất."
+update.portable_blocked: "Tự động cập nhật bản portable bị tắt trong thư mục này (chỉ đọc, Program Files hoặc OneDrive)."
