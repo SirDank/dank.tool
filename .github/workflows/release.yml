@@ -36,7 +36,17 @@ jobs:
             Write-Host "SENTRY_AUTH_TOKEN not set; skipping PDB upload"
             exit 0
           }
-          sentry-cli debug-files upload --include-sources target\release\dank_tool.pdb
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/getsentry/sentry-cli/releases/latest" -Headers @{ "User-Agent" = "dank-tool-release" }
+          $asset = $rel.assets | Where-Object { $_.name -eq "sentry-cli-Windows-x86_64.exe" } | Select-Object -First 1
+          if (-not $asset) { throw "sentry-cli-Windows-x86_64.exe not found in getsentry/sentry-cli $($rel.tag_name)" }
+          $cli = Join-Path $env:RUNNER_TEMP "sentry-cli.exe"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $cli
+          if ($asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
+            $expected = $Matches[1].ToLower()
+            $actual = (Get-FileHash $cli -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne $expected) { throw "sentry-cli SHA-256 mismatch: expected $expected, got $actual" }
+          }
+          & $cli debug-files upload --include-sources target\release\dank_tool.pdb
 
       - name: Install latest Inno Setup
         shell: pwsh
