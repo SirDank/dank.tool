@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Fixed
+- Legacy v3→v4 updater (`__src__/updater.py`) now falls back from `Downloads` to `%TEMP%` when saving the setup `.exe` and prints the actual path/error instead of swallowing it.
+
 ## [4.0.1] - 2026-12-23
 
 ### Changed

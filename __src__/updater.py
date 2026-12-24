@@ -79,7 +79,7 @@ except Exception:
     try:
         os.chdir(os.environ["TEMP"])
     except Exception:
-        os.chdir("C:\\")
+        pass
 
 print(clr(f"\n  - Downloading {installer_name}..."))
 while True:
@@ -144,17 +144,35 @@ if not expected or actual != expected:
     )
     sys.exit("SHA-256 mismatch!")
 
-try:
-    with open(installer_name, "wb") as f:
-        f.write(data)
-except Exception:
+save_dirs = []
+for _d in (
+    os.path.join(os.environ.get("USERPROFILE", ""), "Downloads"),
+    os.environ.get("TEMP", ""),
+    os.getcwd(),
+):
+    if _d and os.path.isdir(_d) and _d not in save_dirs:
+        save_dirs.append(_d)
+
+installer_path = None
+last_save_err = None
+for _d in save_dirs:
+    _cand = os.path.join(_d, installer_name)
+    try:
+        with open(_cand, "wb") as f:
+            f.write(data)
+        installer_path = _cand
+        break
+    except Exception as exc:
+        last_save_err = f"{_cand}: {exc}"
+
+if not installer_path:
     cls()
-    if input(clr(f"\n  - Failed to save file! Open [{setup_url}] in browser? [y/n]: ") + red) == "y":
+    if input(clr(f"\n  - Failed to save file ({last_save_err})! Open [{setup_url}] in browser? [y/n]: ") + red) == "y":
         webbrowser.open(setup_url)
     sys.exit("Failed to save installer!")
 
 print(clr(f"\n  - Launching {tag} installer (dank-tool)..."))
 # os.startfile delegates to Windows Shell (outside dank.tool.exe's process tree, handles UAC).
-os.startfile(os.path.abspath(installer_name))
+os.startfile(installer_path)
 # Kill legacy v3 process name (no /t!) so Inno Setup can replace {app}\dank.tool.exe -> dank-tool.exe cleanly.
 subprocess.run(["taskkill", "/f", "/im", "dank.tool.exe"], check=False)
