@@ -18,7 +18,7 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.6", features = ["derive"] }
 crossterm = "0.29"
 directories = "6"
-discord-rich-presence = "=1.1.0"
+discord-rich-presence = "=1.2.0"
 ed25519-dalek = "3.0"
 futures-util = "0.3"
 hex = "0.4"
